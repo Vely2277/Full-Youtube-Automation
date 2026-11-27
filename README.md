@@ -4,7 +4,7 @@ A local Python CLI that calls an image-generation API and a depth-estimation API
 
 The renderer runs on the laptop. It does not expose a server or create public tunnels; both API services must already be reachable at the URLs you configure.
 
-## Requirements
+## Requirements - My requirements
 
 - Windows with Python 3.10 or newer (Python 3.13 is recommended for current binary wheels)
 - Network access to the configured image and depth API services
