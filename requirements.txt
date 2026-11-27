@@ -1,0 +1,7 @@
+numpy>=2.0
+opencv-python>=4.10
+python-dotenv>=1.0
+requests>=2.32
+imageio-ffmpeg>=0.5
+openai>=1.12.0
+

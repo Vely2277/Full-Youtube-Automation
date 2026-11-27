@@ -1,0 +1,113 @@
+# Brush-Reveal Explainer Video
+
+A local Python CLI that calls an image-generation API and a depth-estimation API, then renders a foreground-first brush reveal, a black-and-white hold, and a top-to-bottom color wipe to H.264 MP4. It can also skip image generation and start from a local image.
+
+The renderer runs on the laptop. It does not expose a server or create public tunnels; both API services must already be reachable at the URLs you configure.
+
+## Requirements
+
+- Windows with Python 3.10 or newer (Python 3.13 is recommended for current binary wheels)
+- Network access to the configured image and depth API services
+- Python dependencies from `requirements.txt`; `imageio-ffmpeg` supplies the FFmpeg binary
+
+From PowerShell:
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+```
+
+Edit `.env` and set `IMAGE_API_BASE_URL`, `IMAGE_API_TOKEN`, and `DEPTH_API_BASE_URL`. The image API key is required and is sent by the OpenAI SDK as a bearer token. `DEPTH_API_TOKEN` is optional and is sent only to the configured depth service. Keep `.env` private.
+
+## API contract
+
+Set `IMAGE_API_BASE_URL` to the OpenAI-compatible API base URL, including `/v1` (for example, `https://your-image-service.example/v1`). The OpenAI SDK calls its Images generations route. `DEPTH_API_BASE_URL` is combined with `DEPTH_API_PATH` (default `/depth-checker`).
+
+### Image generation
+
+Image generation uses the OpenAI Python SDK with `client.images.generate`. The request uses the model, prompt, and configured size, and asks for base64 output:
+
+```json
+{
+  "model": "z-image-turbo",
+  "prompt": "A simple 2D vector explainer illustration",
+  "size": "1024x576",
+  "response_format": "b64_json"
+}
+```
+
+The API key is read from `IMAGE_API_TOKEN`; set it in your local `.env`. The model defaults to `z-image-turbo`; change `IMAGE_MODEL` if your service expects a different identifier. The returned `data[0].b64_json` is decoded into the source image.
+
+### Depth estimation
+
+The client sends a multipart POST with the normalized source PNG in the `file` field. The default expected response is a single-channel, 8-bit grayscale PNG, normalized from 0 to 255. JSON base64 or URL responses are also accepted. Returned depth maps are resized locally to match the source dimensions if needed.
+
+The normalized depth convention must be checked against a sample: by default, higher values are treated as nearer foreground. Set `DEPTH_INVERT=true` (or use `--depth-invert`) if the service uses the opposite polarity. `DEPTH_THRESHOLD` selects the foreground; the background is always its complement, so every pixel participates in exactly one brush pass.
+
+## Run
+
+Generate a source image, request its depth map, and render:
+
+```powershell
+python -m explainer_video --prompt "A clean 2D vector explainer scene with a person in a garden"
+```
+
+Run the prompt saved in `prompt.json`:
+
+```powershell
+python run_prompt.py
+```
+
+Additional CLI options are passed through to the pipeline, for example:
+
+```powershell
+python run_prompt.py --output .\outputs\garden.mp4 --overwrite
+```
+
+Use an existing local image instead (depth estimation and rendering still run):
+
+```powershell
+python -m explainer_video --input-image .\scene_01.png --output .\outputs\scene_01.mp4
+```
+
+The source and normalized depth PNG are saved alongside the MP4 as `<output>_source.png` and `<output>_depth.png`. Existing MP4s are not overwritten unless `--overwrite` is supplied. For example:
+
+```powershell
+python -m explainer_video --prompt "Minimal vector explainer scene" `
+  --width 1280 --height 720 --fps 30 `
+  --depth-threshold 0.55 --brush-radius 6 --brush-stride 4 `
+  --points-per-frame 1200 --color-wipe-frames 48 `
+  --output .\outputs\scene_01.mp4
+```
+
+All rendering values also have `.env` defaults. Width and height must be even 16:9 dimensions; the initial defaults are 1024x576 at 24 FPS for faster testing. Use 1280x720 for HD.
+
+## What the render does
+
+1. Obtains a color image, fits it to the configured 16:9 dimensions, and saves the normalized source PNG.
+2. Requests and validates a grayscale depth image, resizing it to the exact source dimensions when required.
+3. Smooths the thresholded foreground mask and constructs the complementary background mask.
+4. Draws the foreground first and background second using serpentine, banded brush stamps over a paper-colored canvas. Each pass is completed before the next, including empty-mask cases.
+5. Holds the completed grayscale/edge sketch, then wipes the original color from top to bottom. The last raw frame and any final hold frames use the original normalized source pixels.
+6. Streams frames directly to FFmpeg as H.264 MP4 (`yuv420p`); no temporary frame sequence is created. FFmpeg failures are reported.
+
+The raw final frame is the exact normalized source image. H.264 `yuv420p` is a lossy, chroma-subsampled format, so the final frame decoded from the MP4 cannot be guaranteed to be pixel-identical. The saved source PNG is the pixel-exact reference.
+
+## Useful options
+
+- `--show-brush-tip`: draw a small tip indicator during brush passes.
+- `--no-wipe-line`: omit the highlight at the color-wipe boundary.
+- `--source-output` / `--depth-output`: choose diagnostic image paths.
+- `--depth-invert` / `--no-depth-invert`: override `.env` depth polarity.
+- `--overwrite`: replace an existing MP4 output.
+
+The main tuning settings are `DEPTH_THRESHOLD`, `BRUSH_RADIUS`, `BRUSH_STRIDE`, `POINTS_PER_FRAME`, `BW_HOLD_FRAMES`, `COLOR_WIPE_FRAMES`, `FPS`, `WIDTH`, `HEIGHT`, and `OUTPUT_PATH`.
+
+## Tests
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
