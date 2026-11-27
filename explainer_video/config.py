@@ -63,6 +63,8 @@ class Settings:
     brush_stride: int
     points_per_frame: int
     morphology_kernel: int
+    drawing_duration_seconds: float
+    drawing_region_count: int
     bw_hold_frames: int
     color_wipe_frames: int
     final_hold_frames: int
@@ -88,6 +90,8 @@ class Settings:
             brush_stride=_integer("BRUSH_STRIDE", 4),
             points_per_frame=_integer("POINTS_PER_FRAME", 1200),
             morphology_kernel=_integer("MORPHOLOGY_KERNEL", 3),
+            drawing_duration_seconds=_number("DRAWING_DURATION_SECONDS", 5.0),
+            drawing_region_count=_integer("DRAWING_REGION_COUNT", 40),
             bw_hold_frames=_integer("BW_HOLD_FRAMES", 24),
             color_wipe_frames=_integer("COLOR_WIPE_FRAMES", 48),
             final_hold_frames=_integer("FINAL_HOLD_FRAMES", 12),
@@ -114,6 +118,10 @@ class Settings:
             raise ValueError("MORPHOLOGY_KERNEL must be at least 1.")
         if self.morphology_kernel % 2 == 0:
             raise ValueError("MORPHOLOGY_KERNEL must be odd.")
+        if self.drawing_duration_seconds <= 0:
+            raise ValueError("DRAWING_DURATION_SECONDS must be greater than zero.")
+        if self.drawing_region_count < 1:
+            raise ValueError("DRAWING_REGION_COUNT must be at least 1.")
         if min(self.bw_hold_frames, self.color_wipe_frames, self.final_hold_frames) < 0:
             raise ValueError("Animation hold and wipe frame counts cannot be negative.")
         if self.color_wipe_frames < 1:

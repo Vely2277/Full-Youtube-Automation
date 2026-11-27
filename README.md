@@ -44,7 +44,7 @@ The API key is read from `IMAGE_API_TOKEN`; set it in your local `.env`. The mod
 
 The client sends a multipart POST with the normalized source PNG in the `file` field. The default expected response is a single-channel, 8-bit grayscale PNG, normalized from 0 to 255. JSON base64 or URL responses are also accepted. Returned depth maps are resized locally to match the source dimensions if needed.
 
-The normalized depth convention must be checked against a sample: by default, higher values are treated as nearer foreground. Set `DEPTH_INVERT=true` (or use `--depth-invert`) if the service uses the opposite polarity. `DEPTH_THRESHOLD` selects the foreground; the background is always its complement, so every pixel participates in exactly one brush pass.
+The normalized depth convention must be checked against a sample: by default, higher values are treated as nearer foreground. Set `DEPTH_INVERT=true` (or use `--depth-invert`) if the service uses the opposite polarity. Depth helps order local regions from near to far; it is not treated as an object-segmentation map.
 
 ## Run
 
@@ -64,6 +64,12 @@ Additional CLI options are passed through to the pipeline, for example:
 
 ```powershell
 python run_prompt.py --output .\outputs\garden.mp4 --overwrite
+```
+
+The B&W drawing phase defaults to 5 seconds and can be changed per run:
+
+```powershell
+python run_prompt.py --drawing-duration 8 --drawing-regions 40
 ```
 
 Use an existing local image instead (depth estimation and rendering still run):
@@ -88,22 +94,26 @@ All rendering values also have `.env` defaults. Width and height must be even 16
 
 1. Obtains a color image, fits it to the configured 16:9 dimensions, and saves the normalized source PNG.
 2. Requests and validates a grayscale depth image, resizing it to the exact source dimensions when required.
-3. Smooths the thresholded foreground mask and constructs the complementary background mask.
-4. Draws the foreground first and background second using serpentine, banded brush stamps over a paper-colored canvas. Each pass is completed before the next, including empty-mask cases.
-5. Holds the completed grayscale/edge sketch, then wipes the original color from top to bottom. The last raw frame and any final hold frames use the original normalized source pixels.
+3. Creates a complete color/depth-aware SLIC partition, merges tiny regions into adjacent pieces, extracts source ink contours, and orders pieces foreground-to-background with nearby spatial ordering.
+4. Draws each region locally on a paper-colored canvas: source ink contours first, then clipped directional brush strokes inside the region. The B&W phase has a configurable fixed frame budget (5 seconds by default); it contains no frame-wide reveal boundary.
+5. Holds the completed grayscale/edge scene, then runs the single top-to-bottom color wipe. The last raw frame and final hold frames use the original normalized source pixels.
 6. Streams frames directly to FFmpeg as H.264 MP4 (`yuv420p`); no temporary frame sequence is created. FFmpeg failures are reported.
 
 The raw final frame is the exact normalized source image. H.264 `yuv420p` is a lossy, chroma-subsampled format, so the final frame decoded from the MP4 cannot be guaranteed to be pixel-identical. The saved source PNG is the pixel-exact reference.
+
+SLIC image regions are local visual pieces, not semantic object masks: a character can be split into several regions. This CPU-only renderer makes the drawing localized and avoids a screen-wide B&W sweep, but does not guarantee one complete region per real-world object.
 
 ## Useful options
 
 - `--show-brush-tip`: draw a small tip indicator during brush passes.
 - `--no-wipe-line`: omit the highlight at the color-wipe boundary.
 - `--source-output` / `--depth-output`: choose diagnostic image paths.
+- `--drawing-duration`: B&W drawing time in seconds (default: 5).
+- `--drawing-regions`: target number of local drawing regions (default: 40).
 - `--depth-invert` / `--no-depth-invert`: override `.env` depth polarity.
 - `--overwrite`: replace an existing MP4 output.
 
-The main tuning settings are `DEPTH_THRESHOLD`, `BRUSH_RADIUS`, `BRUSH_STRIDE`, `POINTS_PER_FRAME`, `BW_HOLD_FRAMES`, `COLOR_WIPE_FRAMES`, `FPS`, `WIDTH`, `HEIGHT`, and `OUTPUT_PATH`.
+The main tuning settings are `DRAWING_DURATION_SECONDS`, `DRAWING_REGION_COUNT`, `DEPTH_THRESHOLD`, `BRUSH_RADIUS`, `BRUSH_STRIDE`, `POINTS_PER_FRAME`, `BW_HOLD_FRAMES`, `COLOR_WIPE_FRAMES`, `FPS`, `WIDTH`, `HEIGHT`, and `OUTPUT_PATH`.
 
 ## Tests
 

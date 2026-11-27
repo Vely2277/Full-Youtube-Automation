@@ -43,6 +43,16 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--brush-radius", type=int)
     parser.add_argument("--brush-stride", type=int)
     parser.add_argument("--points-per-frame", type=int)
+    parser.add_argument(
+        "--drawing-duration",
+        type=float,
+        help="Target duration for the local B&W brush-drawing phase, in seconds.",
+    )
+    parser.add_argument(
+        "--drawing-regions",
+        type=int,
+        help="Target number of local image regions to draw sequentially.",
+    )
     parser.add_argument("--bw-hold-frames", type=int)
     parser.add_argument("--color-wipe-frames", type=int)
     parser.add_argument("--final-hold-frames", type=int)
@@ -70,6 +80,8 @@ def run(args: argparse.Namespace) -> int:
         "brush_radius": args.brush_radius,
         "brush_stride": args.brush_stride,
         "points_per_frame": args.points_per_frame,
+        "drawing_duration_seconds": args.drawing_duration,
+        "drawing_region_count": args.drawing_regions,
         "bw_hold_frames": args.bw_hold_frames,
         "color_wipe_frames": args.color_wipe_frames,
         "final_hold_frames": args.final_hold_frames,
@@ -148,6 +160,8 @@ def run(args: argparse.Namespace) -> int:
         brush_stride=settings.brush_stride,
         points_per_frame=settings.points_per_frame,
         morphology_kernel=settings.morphology_kernel,
+        drawing_frames=max(2, round(settings.drawing_duration_seconds * settings.fps)),
+        drawing_region_count=settings.drawing_region_count,
         bw_hold_frames=settings.bw_hold_frames,
         color_wipe_frames=settings.color_wipe_frames,
         final_hold_frames=settings.final_hold_frames,
