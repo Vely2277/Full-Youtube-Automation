@@ -21,6 +21,93 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 Edit `.env` and set `IMAGE_API_BASE_URL`, `IMAGE_API_TOKEN`, and `DEPTH_API_BASE_URL`. The image API key is required and is sent by the OpenAI SDK as a bearer token. `DEPTH_API_TOKEN` is optional and is sent only to the configured depth service. Keep `.env` private.
 
+## Gemma 4 story and chat planning
+
+Gemma planning is a separate workflow from image generation and rendering. Configure
+the OpenAI-compatible Gemma Chat Completions endpoint in the private `.env` file:
+
+```dotenv
+GEMMA_API_BASE_URL=https://your-gemma-service.example/v1
+GEMMA_API_TOKEN=your-gemma-token
+GEMMA_MODEL=gemma-4
+GEMMA_API_TIMEOUT_SECONDS=600
+GEMMA_MAX_TOKENS=16384
+GEMMA_PROJECTS_DIR=workspace/gemma_projects
+```
+
+Use the exact model identifier configured by the hosted server for `GEMMA_MODEL`.
+The base URL should be the API base, normally ending in `/v1`; the OpenAI SDK
+requests `/chat/completions`. Gemma has its own token and URL settings, separate
+from the Z-Image-Turbo and depth credentials. Do not commit `.env`.
+
+The system keeps the entire ordered system/user/assistant message list locally and
+sends it with every Chat Completions request. This is client-managed conversation
+history; the endpoint does not retain a session. llama-server may reuse cached
+prompt prefixes for speed, but the application does not rely on that cache for
+memory. History is never silently truncated. If the full request exceeds the
+context configured on the hosted Gemma 4 server, the API error is reported and the
+saved conversation remains available. Keep the server context configured for the
+intended 128k window.
+
+## Story-planning workflow
+
+The stages are deliberately ordered. `create` writes the complete story first and
+does not generate a Story Bible, chapter scenes, narration, images, or video:
+
+```powershell
+python run_gemma.py create --project rooftop-garden `
+  --topic "How rooftop gardens help cities" --duration-minutes 30
+```
+
+If the story call reaches its output-token limit, it is not saved as complete.
+Increase `GEMMA_MAX_TOKENS` and retry that stage:
+
+```powershell
+python run_gemma.py generate-story --project rooftop-garden
+```
+
+After the full story is saved, derive the Story Bible and locks, then generate every
+chapter's visual scenes. Chapter scenes contain visual prompts and stable IDs only;
+they do not contain narration.
+
+```powershell
+python run_gemma.py generate-bible --project rooftop-garden
+python run_gemma.py all-chapters --project rooftop-garden
+```
+
+Only after all visual chapters exist, generate scene-matched voiceover. The CLI
+generates narration chapter by chapter, validates that every scene ID appears
+exactly once and in order, and writes a continuous script. Finally, Python compiles
+image prompts from the fixed art style, setting lock, character locks, scene visual
+prompt, and optional temporary state override:
+
+```powershell
+python run_gemma.py all-voiceover --project rooftop-garden
+python run_gemma.py compile-prompts --project rooftop-garden
+python run_gemma.py status --project rooftop-garden
+```
+
+Projects are saved under `GEMMA_PROJECTS_DIR` (default `workspace/gemma_projects`).
+The main artifacts are `01_full_story.md`, `02_story_bible.json`,
+`03_raw_chapters/`, `03_scenes.json`, `04_voiceover_chapters/`,
+`04_voiceover_scenes.json`, `04_full_voiceover_script.txt`, and
+`05_image_prompts.json`. Character IDs use readable numbered forms such as
+`CHAR_1_MARCUS`; Python validates every character and setting reference before
+accepting scenes. A deliberate scene-specific outfit/state change belongs in
+`state_override`, so it can take precedence over the stable visual lock.
+
+Gemma responses use JSON Schema where structured output is required and are
+validated again in Python. Invalid structured output is retried once and then
+reported explicitly. `chat` can continue the saved conversation at any point:
+
+```powershell
+python run_gemma.py chat --project rooftop-garden
+```
+
+Type `/exit` to leave. This planning phase creates text and final image prompts
+only. It does not call Z-Image-Turbo or the depth service, generate audio, or
+render/assemble video.
+
 ## API contract
 
 Set `IMAGE_API_BASE_URL` to the OpenAI-compatible API base URL, including `/v1` (for example, `https://your-image-service.example/v1`). The OpenAI SDK calls its Images generations route. `DEPTH_API_BASE_URL` is combined with `DEPTH_API_PATH` (default `/depth-checker`).

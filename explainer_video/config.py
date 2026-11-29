@@ -52,6 +52,12 @@ class Settings:
     depth_api_base_url: str | None
     depth_api_path: str
     depth_api_token: str | None
+    gemma_api_base_url: str | None
+    gemma_api_token: str | None
+    gemma_model: str
+    gemma_projects_dir: Path
+    gemma_api_timeout_seconds: float
+    gemma_max_tokens: int
     api_timeout_seconds: float
     output_path: Path
     width: int
@@ -79,6 +85,14 @@ class Settings:
             depth_api_base_url=_optional_string("DEPTH_API_BASE_URL"),
             depth_api_path=os.getenv("DEPTH_API_PATH", "/depth-checker").strip(),
             depth_api_token=_optional_string("DEPTH_API_TOKEN"),
+            gemma_api_base_url=_optional_string("GEMMA_API_BASE_URL"),
+            gemma_api_token=_optional_string("GEMMA_API_TOKEN"),
+            gemma_model=os.getenv("GEMMA_MODEL", "gemma-4").strip(),
+            gemma_projects_dir=Path(
+                os.getenv("GEMMA_PROJECTS_DIR", "workspace/gemma_projects")
+            ).expanduser(),
+            gemma_api_timeout_seconds=_number("GEMMA_API_TIMEOUT_SECONDS", 600.0),
+            gemma_max_tokens=_integer("GEMMA_MAX_TOKENS", 16384),
             api_timeout_seconds=_number("API_TIMEOUT_SECONDS", 120.0),
             output_path=Path(os.getenv("OUTPUT_PATH", "output.mp4")).expanduser(),
             width=_integer("WIDTH", 1024),
@@ -102,6 +116,8 @@ class Settings:
     def validate(self) -> None:
         if not self.image_model:
             raise ValueError("IMAGE_MODEL cannot be empty.")
+        if not self.gemma_model:
+            raise ValueError("GEMMA_MODEL cannot be empty.")
         if self.width < 2 or self.height < 2 or self.width % 2 or self.height % 2:
             raise ValueError("WIDTH and HEIGHT must be positive even numbers for yuv420p.")
         if self.width * 9 != self.height * 16:
@@ -128,4 +144,8 @@ class Settings:
             raise ValueError("COLOR_WIPE_FRAMES must be at least 1.")
         if self.api_timeout_seconds <= 0:
             raise ValueError("API_TIMEOUT_SECONDS must be greater than zero.")
+        if self.gemma_api_timeout_seconds <= 0:
+            raise ValueError("GEMMA_API_TIMEOUT_SECONDS must be greater than zero.")
+        if self.gemma_max_tokens < 1:
+            raise ValueError("GEMMA_MAX_TOKENS must be at least 1.")
 

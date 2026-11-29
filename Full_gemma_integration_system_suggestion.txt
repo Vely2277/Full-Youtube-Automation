@@ -1,0 +1,361 @@
+Here is the complete, end-to-end **System Brain & Production Blueprint**—designed so you can drop this straight into a Python orchestrator on your Windows laptop talking to your Kaggle `llama-server` (`Gemma-3-27B-it-QAT-Q4_0`) and Z-Image-Turbo / local OpenCV renderer without missing a single wire.
+
+---
+
+## 1. System Architecture & Project Layout
+
+Keep a clean, deterministic folder tree on disk. Every stage writes JSON/media artifacts so if anything crashes at minute 22, you resume from that stage instead of re-running Gemma or re-rendering finished scenes.
+
+```text
+explainer_pipeline/
+├── config.py                  # URLs, FPS, WPM rate, style prefixes, paths
+├── llm_client.py              # OpenAI-compatible wrapper for llama-server (JSON Schema enforced)
+├── stage1_bible.py            # Generates Master Story Bible + Locked Character/Setting Registry
+├── stage2_chapters.py         # Generates chapter-by-chapter scenes + Python validation/prompt injection
+├── stage3_voiceover.py        # Continuous TTS + exact per-scene start/end timestamp extraction
+├── stage4_assets.py           # Calls Z-Image-Turbo + Depth estimator for each scene
+├── stage5_renderer.py         # Local OpenCV + scikit-image object-aware B&W -> Color Wipe renderer
+├── stage6_assemble.py         # FFmpeg video concat + continuous VO + ducked BGM mux
+├── run_pipeline.py            # Master orchestrator
+└── workspace/<project_slug>/
+    ├── 01_story_bible.json
+    ├── 02_raw_chapters/
+    ├── 02_validated_scenes.json
+    ├── 03_voiceover_full.mp3
+    ├── 03_manifest.json       # Single source of truth (exact start_sec, end_sec, final_prompt)
+    ├── 04_images/             # scene_001.png ...
+    ├── 04_depth/              # scene_001_depth.npy ...
+    ├── 05_clips/              # scene_001.mp4 ...
+    └── final_video.mp4
+
+```
+
+---
+
+## 2. How `llama-server` Should Be Started on Kaggle
+
+Start `llama-server` on your `2× T4` session with flags tuned for structured JSON reliability, multi-GPU split, and zero OOM crashes:
+
+```bash
+/kaggle/working/llama.cpp/build/bin/llama-server \
+  -m /kaggle/working/models/gemma-3-27b-it-qat-q4_0.gguf \
+  --host 0.0.0.0 --port 8080 \
+  -ngl 999 \
+  --split-mode layer \
+  -c 32768 \
+  -np 1 \
+  --jinja
+
+```
+
+* **`-np 1`:** Allocates the entire `32,768`-token context to your single pipeline worker instead of splitting context across parallel slots.
+* **`response_format` with `json_schema`:** `llama-server` natively compiles JSON Schemas into a GBNF grammar at generation time, making broken JSON syntax impossible. Keep schemas flat with `"additionalProperties": false` and all fields listed in `"required"`, and enforce numeric ranges (`4` to `10` seconds) in Python afterward.
+
+---
+
+## 3. Stage-by-Stage Brain & Exact Prompts
+
+### Stage 1: Master Story Bible & Character/Setting Lock (`stage1_bible.py`)
+
+**Goal:** Run **once** per video. Produces the narrative arc, chapter roadmap, and **immutable visual locks** so characters and recurring locations never drift across 200+ scenes.
+
+* **System Prompt (Stage 1):**
+> You are the Lead Showrunner and Visual Director for a 16:9 minimalist 2D vector explainer series. Given a topic and target runtime, output a complete Story Bible in strict JSON.
+> Rules:
+> 1. Split the video into chapters of ~5 minutes each (e.g., 6 chapters for 30 minutes).
+> 2. Create a `characters` registry. Every recurring person, mascot, or key visual entity gets a unique uppercase ID (`CHAR_...`) and a concise, concrete `visual_lock` describing silhouette, hair, clothing, and dominant colors (no personality traits, only drawable visual facts).
+> 3. Create a `settings` registry (`SET_...`) with concrete visual descriptions of recurring locations.
+> 4. Plan the complete beginning, middle, climax, and resolution so every chapter ends on a clear narrative handoff.
+> 
+> 
+
+
+* **Stage 1 JSON Schema (`01_story_bible.json`):**
+```json
+{
+  "title": "string",
+  "logline": "string",
+  "global_art_style": "16:9 minimalist 2D vector explainer illustration, clean dark ink outlines, flat cel-shaded colors, clear foreground-background separation",
+  "characters": [
+    {
+      "id": "CHAR_MARCUS",
+      "name": "Marcus",
+      "visual_lock": "late-20s man, short black curly hair, round glasses, olive utility jacket, dark trousers, brown messenger bag"
+    }
+  ],
+  "settings": [
+    {
+      "id": "SET_LAB",
+      "visual_lock": "clean modern engineering workshop, wooden workbench, pegboard with wrenches, warm desk lamp, soft light-gray wall"
+    }
+  ],
+  "chapters": [
+    {
+      "chapter_num": 1,
+      "chapter_title": "string",
+      "target_minutes": 5,
+      "key_events": ["string"],
+      "ending_state": "string"
+    }
+  ]
+}
+
+```
+
+
+
+---
+
+### Stage 2: Chapter Scene Generation + Python Validation (`stage2_chapters.py`)
+
+**Goal:** Loop `chapter_num = 1..N`. Gemma **never** repeats the long `visual_lock` strings—it only emits short IDs (`active_characters`, `setting_id`) and the scene-specific action. Python validates the timing and builds the exact `final_prompt`.
+
+* **What You Send to Gemma on Chapter `k`:**
+1. `01_story_bible.json` (compressed: title, characters/settings ID table, current chapter outline).
+2. `rolling_summary`: 4–6 bullet points summarizing what already happened in Chapters `1 .. k-1` (generated or updated after each chapter so memory stays 100% intact without blowing context).
+3. `previous_tail`: The last 2 scenes of Chapter `k-1` so the spoken voiceover transitions smoothly across chapter boundaries.
+
+
+* **System Prompt (Stage 2):**
+> You are writing Chapter {k} of a continuous narrated explainer video. Output strict JSON containing an ordered list of scenes.
+> Rules:
+> 1. Continuous Narration: Each scene's `voiceover` must flow seamlessly from the previous scene as one unbroken script—never announce chapter numbers or say "In this scene".
+> 2. Pacing Math: Pick `target_sec` as an integer from 4 to 10 based on visual complexity. Write `voiceover` at ~2.5 spoken words per second (`target_sec * 2.5` words: 4s = ~10 words, 8s = ~20 words, 10s = ~25 words). Write numbers as spoken words (e.g., "twenty-four" not "24").
+> 3. Character & Setting Locks: Only reference IDs defined in the Story Bible via `active_characters` and `setting_id`. Do NOT re-describe their base appearance in `scene_action` unless a temporary change occurs (e.g., "wearing a safety helmet").
+> 4. Visual Composition: Describe concrete physical subjects, clear pose/action, and depth layers (foreground subject vs. background) suitable for 2D outline drawing.
+> 
+> 
+
+
+* **Gemma Output Per Chapter (`02_raw_chapters/ch_01.json`):**
+```json
+{
+  "chapter_num": 1,
+  "chapter_summary_for_next": "3-sentence recap of events and state at end of chapter",
+  "scenes": [
+    {
+      "target_sec": 8,
+      "voiceover": "Every single morning, Marcus walked past the same locked server room without realizing what was running inside.",
+      "setting_id": "SET_LAB",
+      "active_characters": ["CHAR_MARCUS"],
+      "outfit_or_state_override": "",
+      "scene_action": "medium shot, Marcus walking left-to-right past a heavy steel door with a blinking red status light in the background"
+    }
+  ]
+}
+
+```
+
+
+* **Deterministic Python Validation & Prompt Builder (`validate_and_compile`):**
+Run this immediately after every chapter call:
+```python
+def compile_scenes(bible: dict, chapters: list[dict]) -> list[dict]:
+    char_map = {c["id"]: c["visual_lock"] for c in bible["characters"]}
+    set_map = {s["id"]: s["visual_lock"] for s in bible["settings"]}
+    style = bible["global_art_style"]
+
+    compiled = []
+    idx = 1
+    for ch in chapters:
+        for s in ch["scenes"]:
+            vo = " ".join(s["voiceover"].strip().split())
+            if not vo:
+                continue
+
+            # 1. Clamp Gemma's complexity pick (4..10s) and cross-check word rate (2.5 wps)
+            gemma_sec = max(4.0, min(10.0, float(s.get("target_sec", 8))))
+            word_count = len(vo.split())
+            word_est_sec = word_count / 2.5
+            planned_sec = round(max(gemma_sec, word_est_sec + 0.4), 2)
+
+            # 2. Resolve locked setting & character descriptions
+            setting_desc = set_map.get(s.get("setting_id", ""), "")
+            char_descs = [
+                char_map[cid] for cid in s.get("active_characters", []) if cid in char_map
+            ]
+            override = s.get("outfit_or_state_override", "").strip()
+
+            parts = [style]
+            if setting_desc:
+                parts.append(f"Setting: {setting_desc}")
+            if char_descs:
+                parts.append("Characters: " + "; ".join(char_descs))
+            if override:
+                parts.append(f"Detail override: {override}")
+            parts.append(f"Action: {s['scene_action'].strip()}")
+
+            compiled.append({
+                "scene_index": idx,
+                "scene_id": f"scene_{idx:04d}",
+                "chapter_num": ch["chapter_num"],
+                "voiceover": vo,
+                "word_count": word_count,
+                "planned_sec": planned_sec,
+                "final_prompt": ". ".join(parts) + "."
+            })
+            idx += 1
+    return compiled
+
+```
+
+
+*Notice why this kills the "long loop":* Gemma stays fast and focused on story + short IDs, while Python guarantees valid sequential `scene_0001` IDs, safe timing bounds, and 100% identical character descriptions in every single prompt.
+
+---
+
+### Stage 3: Continuous Voiceover + Exact Scene Timestamps (`stage3_voiceover.py`)
+
+**Goal:** Generate **one continuous voiceover audio track** so tone and prosody never jump, while capturing exact `start_sec` and `end_sec` for every scene.
+
+#### Path A (Best — Zero Extra Models): TTS With Native Word/Sentence Boundaries
+
+**Yes, that works—and using a Descript `.srt` export is actually a smart shortcut if you already use Descript for voiceover/editing**, because Descript exports `.srt` files directly with start and end timecodes (`HH:MM:SS,mmm --> HH:MM:SS,mmm`).
+
+However, **an `.srt` file does not automatically know which subtitle block belongs to which Gemma scene** unless you match the subtitle lines to your `scenes` list in Python. Because `.srt` cues are split by caption line length/pacing rather than by your `scene_id` boundaries, you bridge that in Python.
+
+---
+
+### How to Make Descript `.srt` Work With Your Pipeline
+
+#### 1. Export the Continuous Audio + `.srt` from Descript
+
+* Generate or finalize your continuous voiceover in Descript so the audio tone is smooth across the full script.
+* Export the audio track (`03_voiceover_full.mp3` or `.wav`).
+* Go to **Export → Subtitles**, choose **`.srt`**, and export `03_voiceover_full.srt` (keep `Show speakers` off so speaker labels don't pollute text matching).
+
+#### 2. Parse the `.srt` Into Timed Text Cues in Python
+
+Each block in an `.srt` file has:
+
+1. A cue number (`1`, `2`, ...)
+2. A start and end timestamp (`00:01:12,450 --> 00:01:16,800`)
+3. One or more lines of spoken text
+
+In Python, parse every `.srt` entry into `(start_sec, end_sec, text)` and normalize punctuation/casing/whitespace for matching.
+
+#### 3. Map Each Gemma Scene to `start_sec` and `end_sec`
+
+Since you already have Gemma's exact ordered `scenes` list and each scene's `voiceover` text:
+
+1. Walk through your `scenes` in order (`scene_0001`, `scene_0002`, ...).
+2. Match each scene's words against the sequential `.srt` cues using a sliding cursor (and fuzzy/word-overlap fallback like `difflib.SequenceMatcher` if Descript respells a number, hyphenates a word, or splits a sentence across two `.srt` cues).
+3. Set `scene["start_sec"]` to the start time of the first matched cue for that scene, and `scene["end_sec"]` to the end time of the last matched cue for that scene.
+4. **Snap adjacent boundaries (`scene[i].end_sec = scene[i+1].start_sec`)** and set the final scene's `end_sec` to the full audio duration so there are zero gaps or overlap glitches across the 30-minute timeline.
+
+---
+
+### Watch Out for These 3 Gotchas With `.srt` Matching
+
+1. **Manual UI step:** Unless you automate through a tool/integration, exporting `.srt` from Descript is an export step rather than a zero-touch Python API call—which is why `edge-tts` `WordBoundary` events are cleaner if you want 100% hands-off automation without opening Descript.
+2. **Spelling / punctuation differences:** Descript's transcript/captions may format numbers (`"24"` vs `"twenty-four"`), contractions, or filler edits differently from Gemma's raw JSON `voiceover` string—always normalize text (`lowercase`, strip punctuation, collapse spaces) before matching.
+3. **Short/silent scenes:** If a scene's matched window ends up shorter than `4.0s` and you need visual breathing room, adjust carefully—though locking `render_sec = end_sec - start_sec` keeps narration lip/beat-synced to the exact audio.
+
+[How to Export Subtitles and Captions From Descript For Windows](https://www.youtube.com/watch?v=5mozv4QrFAg) shows the basic Descript subtitle export workflow so you can see where the `.srt` export option sits before wiring Python to parse the timestamps.
+
+
+
+Write the locked timings into **`03_manifest.json`**:
+
+```json
+{
+  "fps": 30,
+  "width": 1920,
+  "height": 1080,
+  "total_audio_sec": 1812.40,
+  "scenes": [
+    {
+      "scene_id": "scene_0001",
+      "start_sec": 0.00,
+      "end_sec": 8.20,
+      "render_sec": 8.20,
+      "voiceover": "...",
+      "final_prompt": "..."
+    }
+  ]
+}
+
+```
+
+* **Frame-exact rule:** Compute `frame_count = round(end_sec * fps) - round(start_sec * fps)` from cumulative timestamps rather than rounding each duration independently—that prevents cumulative 1-frame drift over 250+ scenes.
+
+---
+
+### Stage 4: Image Generation + Depth Map (`stage4_assets.py`)
+
+For each scene in `03_manifest.json`:
+
+1. **Generate `16:9` Image (`1344×768` or `1280×720`, upscaled/padded to `1920×1080`):** Send `scene["final_prompt"]` (plus a consistent negative prompt like `"photorealistic, 3d render, blurry, noisy texture, watermark, text, speech bubble"`) to your Z-Image-Turbo endpoint and save `04_images/scene_0001.png`.
+2. **Generate Depth Map:** Run your depth estimator (e.g., Depth Anything V2 Small/Base on Kaggle or CPU) on `scene_0001.png` and save a normalized `float32` array (`0.0 = far background`, `1.0 = near foreground`) to `04_depth/scene_0001_depth.npy`.
+
+---
+
+### Stage 5: Local Object-Aware Renderer (`stage5_renderer.py`)
+
+Each scene renders independently for its exact `frame_count` at `30 fps` (allowing `multiprocessing.Pool` across your CPU cores).
+
+#### Step 5A: Partition Image Into Local Pieces & Depth-Sort
+
+1. **Extract clean ink lines (`line_art`):** Convert image to grayscale, run adaptive threshold + `cv2.Canny`, and extract contour polylines (`cv2.findContours` with `CHAIN_APPROX_SIMPLE`) grouped by spatial proximity.
+2. **Partition color regions (`skimage.segmentation.slic` + `watershed`):** Segment the image into localized superpixel/watershed patches (`~120–220` compact regions depending on image detail) so every fill stroke stays **strictly inside local object boundaries**—never a giant brush sweeping across the whole screen.
+3. **Depth-sort regions (`skimage.measure.regionprops`):** For every region, compute its mean depth from `scene_0001_depth.npy` and sort **foreground first (`depth` descending), then top-to-bottom within the same depth layer**.
+
+#### Step 5B: Exact Timeline Allocation Inside `frame_count`
+
+Divide `frame_count` (`T = render_sec`) into the 5 mandatory phases:
+
+| Phase | Timeline Window | Visual Behavior |
+| --- | --- | --- |
+| **1. Outline Trace** | `0% – 32%` | Draws local contours piece-by-piece in depth order (foreground subject outlines first, background last) on a clean paper/off-white canvas. |
+| **2. Local Brush Fill** | `32% – 68%` | Fills each segmented region in grayscale/B&W shading using short diagonal/contour-following local brush masks confined strictly to that region's mask. |
+| **3. B&W Hold** | `68% – 76%` | Holds the completed monochrome ink-and-shade illustration so the viewer registers the full drawing. |
+| **4. Top-to-Bottom Color Wipe** | `76% – 90%` | **Only full-frame transition:** A smooth, soft-feathered horizontal wipe (`y = 0 -> H`) reveals the full-color artwork from top to bottom over the B&W sketch. |
+| **5. Final Color Hold** | `90% – 100%` | Holds the crisp full-color frame cleanly until the scene cut. |
+
+*(For very short `4s` scenes, clamp the B&W hold and Color Hold to at least `0.35s` and `0.45s` respectively so the transitions never feel jarring.)*
+
+---
+
+### Stage 6: Final FFmpeg Assembly (`stage6_assemble.py`)
+
+Once all `05_clips/scene_XXXX.mp4` files exist:
+
+1. **Write `concat_list.txt`:**
+```text
+file '05_clips/scene_0001.mp4'
+file '05_clips/scene_0002.mp4'
+...
+
+```
+
+
+2. **Concatenate video + mux continuous voiceover + sidechain-ducked background music in one FFmpeg command:**
+```bash
+ffmpeg -y \
+  -f concat -safe 0 -i concat_list.txt \
+  -i 03_voiceover_full.mp3 \
+  -stream_loop -1 -i assets/ambient_bgm.mp3 \
+  -filter_complex "\
+    [2:a]volume=0.14[bgm]; \
+    [bgm][1:a]sidechaincompress=threshold=0.02:ratio=6:attack=200:release=800[ducked]; \
+    [1:a][ducked]amix=inputs=2:duration=first:dropout_transition=2[aout]" \
+  -map 0:v -map "[aout]" \
+  -c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p \
+  -c:a aac -b:a 192k \
+  -shortest final_video.mp4
+
+```
+
+
+* `-c:v libx264 -crf 18` gives crisp vector lines without compression ringing.
+* `sidechaincompress` automatically lowers background music whenever the narrator speaks and swells gently during pauses.
+
+
+
+---
+
+## 4. Built-In Safeguards for 30-Minute Reliability
+
+* **Checkpointing after every call:** Save `01_story_bible.json` and each `02_raw_chapters/ch_XX.json` immediately upon receipt; on restart, skip any chapter file that already exists and passes schema validation.
+* **Auto-retry on empty/short chapter output:** If Gemma ever returns fewer scenes than expected for a 5-minute chapter (e.g., `< 20` scenes), `stage2_chapters.py` automatically re-prompts that single chapter with `"Expand into 30–38 granular visual scenes covering all key events"` before moving on.
+* **Zero drift guarantee:** Because Stage 5 computes `frame_count` from cumulative `start_sec`/`end_sec` timestamps in `03_manifest.json`, scene `250` stays locked to the exact millisecond of the continuous voiceover.

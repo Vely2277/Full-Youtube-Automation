@@ -4,6 +4,7 @@ __pycache__/
 .env
 .env.example
 outputs/
+workspace/gemma_projects/
 *.mp4
 *_source.png
 *_depth.png
