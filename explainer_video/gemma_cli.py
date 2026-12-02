@@ -7,6 +7,7 @@ import sys
 from explainer_video.config import Settings
 from explainer_video.gemma import GemmaClient
 from explainer_video.gemma_project import GemmaProject, project_path
+from explainer_video.tts import TTSClient
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -14,7 +15,7 @@ def _parser() -> argparse.ArgumentParser:
         prog="gemma-project",
         description=(
             "Create and continue a saved Gemma 4 story-planning conversation. "
-            "This command does not generate images, audio, or videos."
+            "The generate-tts command submits voiceover text and downloads audio."
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
@@ -40,6 +41,7 @@ def _parser() -> argparse.ArgumentParser:
         ("next-voiceover", "Generate voiceover for the next chapter after all scenes exist."),
         ("all-voiceover", "Generate scene-matched voiceover for all chapters."),
         ("compile-prompts", "Compile final image prompts after voiceover is complete."),
+        ("generate-tts", "Send the complete voiceover text to the configured TTS API."),
         ("status", "Show saved project progress and the next required stage."),
     ):
         command = commands.add_parser(command_name, help=help_text)
@@ -118,6 +120,29 @@ def run(args: argparse.Namespace) -> int:
     if args.command == "compile-prompts":
         prompts = project.compile_prompts()
         print(f"Compiled {len(prompts)} final image prompts.")
+        return 0
+    if args.command == "generate-tts":
+        def report_job(job_id: str, wait_seconds: float, words: int) -> None:
+            print(f"TTS job: {job_id}")
+            print(f"Voiceover: {words} words.")
+            if wait_seconds:
+                print(
+                    f"Estimated generation wait: {wait_seconds:.0f} seconds "
+                    "before the first status check."
+                )
+            else:
+                print("Checking the TTS job status immediately.")
+
+        def report_status(status: dict[str, object]) -> None:
+            print(f"TTS job status: {status.get('status', 'unknown')}")
+
+        result = project.generate_voiceover_audio(
+            TTSClient(settings),
+            on_job_created=report_job,
+            on_status=report_status,
+        )
+        print(f"Downloaded WAV and SRT for TTS job {result.job_id}.")
+        print(f"Project files: {project.path / '06_tts'}")
         return 0
     raise ValueError(f"Unknown command: {args.command}")
 

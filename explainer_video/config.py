@@ -52,6 +52,7 @@ class Settings:
     depth_api_base_url: str | None
     depth_api_path: str
     depth_api_token: str | None
+    tts_api_base_url: str | None
     gemma_api_base_url: str | None
     gemma_api_token: str | None
     gemma_model: str
@@ -85,6 +86,7 @@ class Settings:
             depth_api_base_url=_optional_string("DEPTH_API_BASE_URL"),
             depth_api_path=os.getenv("DEPTH_API_PATH", "/depth-checker").strip(),
             depth_api_token=_optional_string("DEPTH_API_TOKEN"),
+            tts_api_base_url=_optional_string("TTS_API_BASE_URL"),
             gemma_api_base_url=_optional_string("GEMMA_API_BASE_URL"),
             gemma_api_token=_optional_string("GEMMA_API_TOKEN"),
             gemma_model=os.getenv("GEMMA_MODEL", "gemma-4").strip(),

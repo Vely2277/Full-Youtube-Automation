@@ -21,6 +21,7 @@ from explainer_video.gemma import (
     validate_voiceover_chapter,
 )
 from explainer_video.gemma_project import GemmaProject
+from explainer_video.tts import TTSJobResult
 
 
 def project_settings(root: Path) -> Settings:
@@ -125,6 +126,33 @@ class FakeGemmaClient:
         return ChatReply(content=content, finish_reason="stop")
 
 
+class FakeTTSClient:
+    def generate_from_file(
+        self,
+        script_path,
+        *,
+        on_job_created=None,
+        on_status=None,
+    ):
+        self.script = script_path.read_text(encoding="utf-8")
+        if on_job_created is not None:
+            on_job_created("tts-job-123", 0.0, len(self.script.split()))
+        completed = {
+            "job_id": "tts-job-123",
+            "status": "completed",
+        }
+        if on_status is not None:
+            on_status(completed)
+        return TTSJobResult(
+            job_id="tts-job-123",
+            wav_bytes=b"RIFF\x04\x00\x00\x00WAVE",
+            srt_text="1\n00:00:00,000 --> 00:00:00,300\nHello\n",
+            chunks=1,
+            word_count=len(self.script.split()),
+            estimated_wait_seconds=0.0,
+        )
+
+
 class GemmaTests(unittest.TestCase):
     def test_client_sends_complete_history_and_json_schema(self):
         settings = project_settings(Path("projects"))
@@ -209,6 +237,8 @@ class GemmaTests(unittest.TestCase):
             chapter_result = project.generate_next_chapter(fake)
             voiceover = project.generate_next_voiceover(fake)
             prompts = project.compile_prompts()
+            fake_tts = FakeTTSClient()
+            tts_result = project.generate_voiceover_audio(fake_tts)
             resumed = GemmaProject.load(settings, "garden-story")
 
             self.assertEqual(story, sample_story())
@@ -233,11 +263,20 @@ class GemmaTests(unittest.TestCase):
             )
             self.assertTrue((resumed.path / "04_full_voiceover_script.txt").is_file())
             self.assertTrue((resumed.path / "05_image_prompts.json").is_file())
+            self.assertIn("Distinct spoken narration for scene 1.", fake_tts.script)
+            self.assertEqual(tts_result.job_id, "tts-job-123")
+            tts_job = json.loads(
+                (resumed.path / "06_tts_job.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(tts_job["status"], "completed")
+            self.assertTrue((resumed.path / tts_job["wav_path"]).is_file())
+            self.assertTrue((resumed.path / tts_job["srt_path"]).is_file())
             full_script = (
                 resumed.path / "04_full_voiceover_script.txt"
             ).read_text(encoding="utf-8")
             self.assertIn("Distinct spoken narration for scene 1.", full_script)
-            self.assertEqual(resumed.status()["next_stage"], "complete")
+            self.assertTrue(resumed.status()["tts_audio_ready"])
+            self.assertEqual(resumed.status()["next_stage"], "align-scenes")
             self.assertEqual(fake.calls[1]["schema"], STORY_BIBLE_SCHEMA)
             self.assertEqual(fake.calls[2]["schema"], CHAPTER_SCENES_SCHEMA)
             self.assertEqual(fake.calls[3]["schema"], VOICEOVER_SCHEMA)

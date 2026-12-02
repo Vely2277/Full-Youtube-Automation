@@ -33,6 +33,7 @@ GEMMA_MODEL=gemma-4
 GEMMA_API_TIMEOUT_SECONDS=600
 GEMMA_MAX_TOKENS=16384
 GEMMA_PROJECTS_DIR=workspace/gemma_projects
+TTS_API_BASE_URL=https://your-current-cloudflare-host.trycloudflare.com
 ```
 
 Use the exact model identifier configured by the hosted server for `GEMMA_MODEL`.
@@ -84,6 +85,7 @@ prompt, and optional temporary state override:
 ```powershell
 python run_gemma.py all-voiceover --project rooftop-garden
 python run_gemma.py compile-prompts --project rooftop-garden
+python run_gemma.py generate-tts --project rooftop-garden
 python run_gemma.py status --project rooftop-garden
 ```
 
@@ -91,10 +93,12 @@ Projects are saved under `GEMMA_PROJECTS_DIR` (default `workspace/gemma_projects
 The main artifacts are `01_full_story.md`, `02_story_bible.json`,
 `03_raw_chapters/`, `03_scenes.json`, `04_voiceover_chapters/`,
 `04_voiceover_scenes.json`, `04_full_voiceover_script.txt`, and
-`05_image_prompts.json`. Character IDs use readable numbered forms such as
-`CHAR_1_MARCUS`; Python validates every character and setting reference before
-accepting scenes. A deliberate scene-specific outfit/state change belongs in
-`state_override`, so it can take precedence over the stable visual lock.
+`05_image_prompts.json`. TTS downloads are stored under `06_tts/` with their job
+ID, and `06_tts_job.json` records job state and artifact paths. Character IDs use
+readable numbered forms such as `CHAR_1_MARCUS`; Python validates every character
+and setting reference before accepting scenes. A deliberate scene-specific
+outfit/state change belongs in `state_override`, so it can take precedence over
+the stable visual lock.
 
 Gemma responses use JSON Schema where structured output is required and are
 validated again in Python. Invalid structured output is retried once and then
@@ -105,8 +109,16 @@ python run_gemma.py chat --project rooftop-garden
 ```
 
 Type `/exit` to leave. This planning phase creates text and final image prompts
-only. It does not call Z-Image-Turbo or the depth service, generate audio, or
-render/assemble video.
+only. `generate-tts` is the next separate production step; it sends the existing
+`04_full_voiceover_script.txt` as the multipart `file` field to
+`POST /generate-file`. Set `TTS_API_BASE_URL` to the current Cloudflare base URL
+without adding `/generate-file`. The TTS service chooses its configured default
+voice; this client does not override the voice. It estimates the first status
+check as `max(0, 0.3 × script word count − 60)` seconds, then checks the job every
+five seconds until it completes or fails. On completion, it downloads and
+validates both WAV and SRT before saving them. The SRT may contain word-level cues
+or phrase-level fallback cues, depending on Whisper output. This step does not
+yet align subtitle cues to scene IDs or render/assemble video.
 
 ## API contract
 

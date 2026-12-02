@@ -24,6 +24,7 @@ from explainer_video.gemma import (
     validate_story_bible,
     validate_voiceover_chapter,
 )
+from explainer_video.tts import TTSClient, TTSJobResult
 
 
 PROJECT_SCHEMA_VERSION = 2
@@ -404,6 +405,100 @@ class GemmaProject:
         _atomic_write_json(self.path / "05_image_prompts.json", compiled)
         return compiled
 
+    def generate_voiceover_audio(
+        self,
+        client: TTSClient,
+        *,
+        on_job_created: Callable[[str, float, int], None] | None = None,
+        on_status: Callable[[dict[str, object]], None] | None = None,
+    ) -> TTSJobResult:
+        if not self.status()["full_voiceover_ready"]:
+            raise ValueError(
+                "Generate and validate the complete scene-mapped voiceover first."
+            )
+        script_path = self.path / "04_full_voiceover_script.txt"
+        job_path = self.path / "06_tts_job.json"
+
+        def persist_job_created(job_id: str, wait_seconds: float, words: int) -> None:
+            _atomic_write_json(
+                job_path,
+                {
+                    "job_id": job_id,
+                    "status": "queued",
+                    "word_count": words,
+                    "estimated_wait_seconds": wait_seconds,
+                },
+            )
+            if on_job_created is not None:
+                on_job_created(job_id, wait_seconds, words)
+
+        def persist_status(status: dict[str, object]) -> None:
+            job_id = status.get("job_id")
+            current = (
+                _read_json_object(job_path)
+                if job_path.is_file()
+                else {"job_id": job_id}
+            )
+            current["status"] = status.get("status", "unknown")
+            if isinstance(status.get("error"), str):
+                current["error"] = status["error"]
+            _atomic_write_json(job_path, current)
+            if on_status is not None:
+                on_status(status)
+
+        existing_job = (
+            _read_json_object(job_path) if job_path.is_file() else {}
+        )
+        existing_status = existing_job.get("status")
+        if existing_status == "completed" and self._tts_audio_ready():
+            raise FileExistsError("This project already has completed TTS audio.")
+        if existing_status in {"queued", "running", "completed"}:
+            job_id = existing_job.get("job_id")
+            if not isinstance(job_id, str) or not job_id:
+                raise ValueError("Saved TTS job is missing its job ID.")
+            words = existing_job.get("word_count")
+            if isinstance(words, bool) or not isinstance(words, int) or words < 1:
+                words = len(script_path.read_text(encoding="utf-8").split())
+            estimated_wait = existing_job.get("estimated_wait_seconds")
+            if (
+                isinstance(estimated_wait, bool)
+                or not isinstance(estimated_wait, (int, float))
+                or estimated_wait < 0
+            ):
+                estimated_wait = 0.0
+            if on_job_created is not None:
+                on_job_created(job_id, float(estimated_wait), words)
+            result = client.resume_job(
+                job_id,
+                word_count=words,
+                estimated_wait_seconds=float(estimated_wait),
+                on_status=persist_status,
+            )
+        else:
+            result = client.generate_from_file(
+                script_path,
+                on_job_created=persist_job_created,
+                on_status=persist_status,
+            )
+        output_dir = self.path / "06_tts"
+        wav_path = output_dir / f"voiceover_{result.job_id}.wav"
+        srt_path = output_dir / f"voiceover_{result.job_id}.srt"
+        _atomic_write_bytes(wav_path, result.wav_bytes)
+        _atomic_write_text(srt_path, result.srt_text)
+        _atomic_write_json(
+            job_path,
+            {
+                "job_id": result.job_id,
+                "status": "completed",
+                "chunks": result.chunks,
+                "word_count": result.word_count,
+                "estimated_wait_seconds": result.estimated_wait_seconds,
+                "wav_path": str(wav_path.relative_to(self.path)),
+                "srt_path": str(srt_path.relative_to(self.path)),
+            },
+        )
+        return result
+
     def _request_structured(
         self,
         client: GemmaClient,
@@ -574,6 +669,7 @@ class GemmaProject:
         chapter_count = len(self.metadata["chapter_targets_minutes"])
         all_chapters = len(completed) == chapter_count
         all_voiceovers = len(voiceovers) == chapter_count
+        tts_audio_ready = self._tts_audio_ready()
         return {
             "project_id": self.metadata["project_id"],
             "topic": self.metadata["topic"],
@@ -586,6 +682,7 @@ class GemmaProject:
             "voiceover_chapters_complete": len(voiceovers),
             "full_voiceover_ready": all_voiceovers
             and (self.path / "04_full_voiceover_script.txt").is_file(),
+            "tts_audio_ready": tts_audio_ready,
             "image_prompts_ready": (self.path / "05_image_prompts.json").is_file(),
             "next_stage": _next_stage(
                 self.story is not None,
@@ -593,9 +690,35 @@ class GemmaProject:
                 all_chapters,
                 all_voiceovers,
                 (self.path / "05_image_prompts.json").is_file(),
+                tts_audio_ready,
             ),
             "messages_saved": len(self.messages),
         }
+
+    def _tts_audio_ready(self) -> bool:
+        job_path = self.path / "06_tts_job.json"
+        if not job_path.is_file():
+            return False
+        job = _read_json_object(job_path)
+        if job.get("status") != "completed":
+            return False
+        wav_relative = job.get("wav_path")
+        srt_relative = job.get("srt_path")
+        if not isinstance(wav_relative, str) or not isinstance(srt_relative, str):
+            return False
+        wav_path = Path(wav_relative)
+        srt_path = Path(srt_relative)
+        if (
+            wav_path.is_absolute()
+            or srt_path.is_absolute()
+            or ".." in wav_path.parts
+            or ".." in srt_path.parts
+        ):
+            raise ValueError("Saved TTS artifact paths must stay inside the project.")
+        return (
+            (self.path / wav_path).is_file()
+            and (self.path / srt_path).is_file()
+        )
 
     def _save_metadata(self) -> None:
         _atomic_write_json(self.path / "project.json", self.metadata)
@@ -610,6 +733,7 @@ def _next_stage(
     chapters_ready: bool,
     voiceover_ready: bool,
     prompts_ready: bool,
+    tts_audio_ready: bool,
 ) -> str:
     if not story_ready:
         return "generate-story"
@@ -621,7 +745,9 @@ def _next_stage(
         return "all-voiceover"
     if not prompts_ready:
         return "compile-prompts"
-    return "complete"
+    if not tts_audio_ready:
+        return "generate-tts"
+    return "align-scenes"
 
 
 def _read_messages(path: Path) -> list[dict[str, str]]:
@@ -678,6 +804,17 @@ def _atomic_write_text(path: Path, value: str) -> None:
     temporary_path = path.with_name(path.name + ".tmp")
     try:
         temporary_path.write_text(value, encoding="utf-8")
+        temporary_path.replace(path)
+    except OSError:
+        temporary_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_bytes(path: Path, value: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_name(path.name + ".tmp")
+    try:
+        temporary_path.write_bytes(value)
         temporary_path.replace(path)
     except OSError:
         temporary_path.unlink(missing_ok=True)
