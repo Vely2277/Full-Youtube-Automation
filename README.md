@@ -21,104 +21,92 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 Edit `.env` and set `IMAGE_API_BASE_URL`, `IMAGE_API_TOKEN`, and `DEPTH_API_BASE_URL`. The image API key is required and is sent by the OpenAI SDK as a bearer token. `DEPTH_API_TOKEN` is optional and is sent only to the configured depth service. Keep `.env` private.
 
-## Gemma 4 story and chat planning
+## Gemma documentary workflow
 
-Gemma planning is a separate workflow from image generation and rendering. Configure
-the OpenAI-compatible Gemma Chat Completions endpoint in the private `.env` file:
+Gemma projects use the OpenAI-compatible Chat Completions endpoint. Configure
+`GEMMA_API_BASE_URL` (normally ending in `/v1`), `GEMMA_API_TOKEN`, `GEMMA_MODEL`,
+`GEMMA_API_TIMEOUT_SECONDS`, `GEMMA_PROJECTS_DIR`, and
+`GEMMA_WORDS_PER_MINUTE` in `.env`. The default speaking rate is 145 words per
+minute. There is no application-side output-token cap; the hosted server still
+enforces its own context and generation limits.
 
-```dotenv
-GEMMA_API_BASE_URL=https://your-gemma-service.example/v1
-GEMMA_API_TOKEN=your-gemma-token
-GEMMA_MODEL=gemma-4
-GEMMA_API_TIMEOUT_SECONDS=600
-GEMMA_MAX_TOKENS=16384
-GEMMA_PROJECTS_DIR=workspace/gemma_projects
-TTS_API_BASE_URL=https://your-current-cloudflare-host.trycloudflare.com
-```
+The complete ordered system, user, and assistant message history is stored locally
+and sent on every request. It is not silently truncated. If the endpoint rejects a
+request because the history exceeds its configured context, the error is surfaced
+and the saved project history remains available.
 
-Use the exact model identifier configured by the hosted server for `GEMMA_MODEL`.
-The base URL should be the API base, normally ending in `/v1`; the OpenAI SDK
-requests `/chat/completions`. Gemma has its own token and URL settings, separate
-from the Z-Image-Turbo and depth credentials. Do not commit `.env`.
-
-The system keeps the entire ordered system/user/assistant message list locally and
-sends it with every Chat Completions request. This is client-managed conversation
-history; the endpoint does not retain a session. llama-server may reuse cached
-prompt prefixes for speed, but the application does not rely on that cache for
-memory. History is never silently truncated. If the full request exceeds the
-context configured on the hosted Gemma 4 server, the API error is reported and the
-saved conversation remains available. Keep the server context configured for the
-intended 128k window.
-
-## Story-planning workflow
-
-The stages are deliberately ordered. `create` writes the complete story first and
-does not generate a Story Bible, chapter scenes, narration, images, or video:
+Create a project brief and an empty research file, then add your validated research
+before generating the story:
 
 ```powershell
 python run_gemma.py create --project rooftop-garden `
-  --topic "How rooftop gardens help cities" --duration-minutes 30
+  --title "The Hidden Rooftop Garden" --duration-minutes 30
 ```
 
-If the story call reaches its output-token limit, it is not saved as complete.
-Increase `GEMMA_MAX_TOKENS` and retry that stage:
+The ordered stages and their CLI commands are:
 
 ```powershell
 python run_gemma.py generate-story --project rooftop-garden
-```
-
-After the full story is saved, derive the Story Bible and locks, then generate every
-chapter's visual scenes. Chapter scenes contain visual prompts and stable IDs only;
-they do not contain narration.
-
-```powershell
 python run_gemma.py generate-bible --project rooftop-garden
-python run_gemma.py all-chapters --project rooftop-garden
-```
-
-Only after all visual chapters exist, generate scene-matched voiceover. The CLI
-generates narration chapter by chapter, validates that every scene ID appears
-exactly once and in order, and writes a continuous script. Finally, Python compiles
-image prompts from the fixed art style, setting lock, character locks, scene visual
-prompt, and optional temporary state override:
-
-```powershell
-python run_gemma.py all-voiceover --project rooftop-garden
+python run_gemma.py plan-chapters --project rooftop-garden
+python run_gemma.py generate-narration --project rooftop-garden
+python run_gemma.py split-narration --project rooftop-garden
+python run_gemma.py all-scenes --project rooftop-garden
 python run_gemma.py compile-prompts --project rooftop-garden
-python run_gemma.py generate-tts --project rooftop-garden
+python run_gemma.py generate-scene-assets --project rooftop-garden
 python run_gemma.py status --project rooftop-garden
 ```
 
-Projects are saved under `GEMMA_PROJECTS_DIR` (default `workspace/gemma_projects`).
-The main artifacts are `01_full_story.md`, `02_story_bible.json`,
-`03_raw_chapters/`, `03_scenes.json`, `04_voiceover_chapters/`,
-`04_voiceover_scenes.json`, `04_full_voiceover_script.txt`, and
-`05_image_prompts.json`. TTS downloads are stored under `06_tts/` with their job
-ID, and `06_tts_job.json` records job state and artifact paths. Character IDs use
-readable numbered forms such as `CHAR_1_MARCUS`; Python validates every character
-and setting reference before accepting scenes. A deliberate scene-specific
-outfit/state change belongs in `state_override`, so it can take precedence over
-the stable visual lock.
+`split-narration` submits the complete narration to TTS first, then asks Gemma for
+exact chapter anchors while TTS runs. Pass `--skip-tts` to defer submission.
+`run-all` runs the Gemma stages through prompt compilation; scene image/depth
+generation is a separate, resumable command because it makes one image and one
+depth API request per scene. TTS collection is also separate:
 
-Gemma responses use JSON Schema where structured output is required and are
-validated again in Python. Invalid structured output is retried once and then
-reported explicitly. `chat` can continue the saved conversation at any point:
+```powershell
+python run_gemma.py collect-tts --project rooftop-garden
+```
+
+The workflow writes `00_research.txt`, `00_brief.json`, `01_story.md`,
+`02_bible.json`, `03_chapters.json`, `03_chapter_stories/`,
+`04_full_script.txt`, `04_chapter_split.json`, `05_narration/`, `05_tts/`,
+`05_tts_job.json`, `06_scenes/`, `06_scenes_manifest.json`,
+`07_image_prompts.json`, and `08_scene_assets/`. The brief uses the configured
+words-per-minute rate; story length is targeted at 1.2 times the narration word
+target. Story acceptance is within ±15% of target and narration within ±10%.
+Truncated text is continued; invalid responses get an initial attempt plus three
+repair retries and are not saved unless validation succeeds.
+
+Chapter plans use exact story openings to slice the source story without loss.
+Narration is written as one complete script, then split using exact openings. Each
+chapter's scenes must copy its narration in order, use Bible IDs, and pass Python
+validation before being saved. For scene copy failures after retries, Python
+preserves the scene cut proportions but restores source narration text. Python
+compiles image prompts from the locked art style, setting and character
+descriptions, temporary state, and visual direction; narration is never included
+in the image prompt.
+
+`generate-scene-assets` sends each compiled prompt individually to the configured
+image API, normalizes the source PNG, requests its depth map, then uses the local
+renderer to save a reveal MP4 beside the source and depth PNG under
+`08_scene_assets/Cxx_Sxxx/`. Completed scenes are skipped on reruns; failed work
+for an individual scene is staged and discarded, so earlier completed scenes are
+preserved. The current image API accepts prompts only; it does not pass character
+or setting reference images. Audio mood/SFX cue generation is defined in the
+prompt suite but is not part of this active workflow.
+
+Use the saved project chat or inspect progress with:
 
 ```powershell
 python run_gemma.py chat --project rooftop-garden
+python run_gemma.py status --project rooftop-garden
 ```
 
-Type `/exit` to leave. This planning phase creates text and final image prompts
-only. `generate-tts` is the next separate production step; it sends the existing
-`04_full_voiceover_script.txt` as the multipart `file` field to
-`POST /generate-file`. Set `TTS_API_BASE_URL` to the current Cloudflare base URL
-without adding `/generate-file`. The TTS service chooses its configured default
-voice; this client does not override the voice. It estimates the first status
-check as `max(0, 0.3 × script word count − 60)` seconds, then checks the job every
-five seconds until it completes or fails. On completion, it downloads and
-validates both WAV and SRT before saving them. The SRT may contain word-level cues
-or phrase-level fallback cues, depending on Whisper output. This step does not
-yet align subtitle cues to scene IDs or render/assemble video.
+Type `/exit` to leave chat. The TTS service uses its configured default voice;
+`TTS_API_BASE_URL` is the base URL without `/generate-file`. The job is persisted
+and polled only when `collect-tts` is run. Completed WAV and SRT files are
+validated before being saved. This workflow does not align subtitle cues to scene
+IDs or assemble a multi-scene final video.
 
 ## API contract
 

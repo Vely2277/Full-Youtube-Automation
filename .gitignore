@@ -2,7 +2,7 @@
 __pycache__/
 *.py[cod]
 .env
-.env.example
+!.env.example
 outputs/
 workspace/gemma_projects/
 *.mp4

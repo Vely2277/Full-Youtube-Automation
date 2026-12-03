@@ -28,6 +28,14 @@ class TTSJobResult:
     estimated_wait_seconds: float
 
 
+@dataclass(frozen=True)
+class TTSJobSubmission:
+    job_id: str
+    status: str
+    word_count: int
+    estimated_wait_seconds: float
+
+
 class TTSClient:
     def __init__(
         self,
@@ -51,6 +59,39 @@ class TTSClient:
         self.timeout = settings.api_timeout_seconds
         self.session = session or requests.Session()
         self.sleep = sleep
+
+    def submit_file(
+        self,
+        script_path: Path,
+        *,
+        on_job_created: Callable[[str, float, int], None] | None = None,
+        on_status: Callable[[dict[str, object]], None] | None = None,
+    ) -> TTSJobSubmission:
+        if not script_path.is_file():
+            raise FileNotFoundError(f"Voiceover script does not exist: {script_path}")
+        try:
+            script_bytes = script_path.read_bytes()
+            script_text = script_bytes.decode("utf-8-sig").strip()
+        except UnicodeDecodeError as exc:
+            raise ValueError("Voiceover script must be UTF-8 encoded text.") from exc
+        if not script_text:
+            raise ValueError("Voiceover script is empty.")
+
+        word_count = len(script_text.split())
+        estimated_wait = max(0.0, word_count * 0.3 - 60.0)
+        job = self._submit(script_path, script_bytes)
+        job_id = _required_string(job, "job_id", "TTS job creation response")
+        if not _valid_job_id(job_id):
+            raise TTSAPIError("TTS service returned an invalid job ID.")
+        initial = self._validate_job_status(job, job_id, on_status)
+        if on_job_created is not None:
+            on_job_created(job_id, estimated_wait, word_count)
+        return TTSJobSubmission(
+            job_id=job_id,
+            status=str(initial["status"]),
+            word_count=word_count,
+            estimated_wait_seconds=estimated_wait,
+        )
 
     def generate_from_file(
         self,

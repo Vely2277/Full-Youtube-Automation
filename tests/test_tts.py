@@ -78,6 +78,36 @@ def tts_settings(root: Path) -> Settings:
 
 
 class TTSTests(unittest.TestCase):
+    def test_submit_file_returns_queued_job_without_polling(self):
+        session = FakeSession([])
+        submitted = []
+        statuses = []
+        with tempfile.TemporaryDirectory() as directory:
+            script_path = Path(directory) / "voiceover.txt"
+            script_path.write_text("one two three four five", encoding="utf-8")
+            client = TTSClient(
+                tts_settings(Path(directory)),
+                session=session,
+                sleep=lambda _: self.fail("submit_file must not wait"),
+            )
+
+            result = client.submit_file(
+                script_path,
+                on_job_created=lambda job_id, wait, words: submitted.append(
+                    (job_id, wait, words)
+                ),
+                on_status=statuses.append,
+            )
+
+        self.assertEqual(result.job_id, "job_123")
+        self.assertEqual(result.status, "queued")
+        self.assertEqual(result.word_count, 5)
+        self.assertEqual(result.estimated_wait_seconds, 0)
+        self.assertEqual(submitted, [("job_123", 0, 5)])
+        self.assertEqual(statuses[0]["status"], "queued")
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(session.calls[0][0], "post")
+
     def test_uploads_script_polls_and_downloads_both_outputs(self):
         session = FakeSession(
             [

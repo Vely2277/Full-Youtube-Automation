@@ -1,41 +1,74 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+import cv2
+
+from explainer_video.api import ServiceClient
 from explainer_video.config import Settings
 from explainer_video.gemma import (
-    CHAPTER_SCENES_SCHEMA,
-    STORY_BIBLE_SCHEMA,
     STORY_SYSTEM_PROMPT,
-    VOICEOVER_SCHEMA,
     ChatReply,
     GemmaClient,
     GemmaValidationError,
-    compile_image_prompts,
-    expected_chapter_minutes,
     parse_json_response,
-    validate_chapter_scenes,
-    validate_full_story,
-    validate_story_bible,
-    validate_voiceover_chapter,
 )
-from explainer_video.tts import TTSClient, TTSJobResult
+from explainer_video.gemma_prompts import (
+    GEMMA_EXTRA_BODY,
+    MODES,
+    STAGES,
+    build_messages,
+    build_retry,
+    format_chapter_stories,
+    format_chapters_list,
+    format_names,
+    format_previous_scene,
+    format_ids,
+    mode_vars,
+    size_vars,
+)
+from explainer_video.gemma_workflow import (
+    BIBLE_SCHEMA,
+    CHAPTER_SPLIT_SCHEMA,
+    SCENES_SHAPE,
+    compile_image_prompts,
+    count_words,
+    dynamic_chapter_schema,
+    restore_scene_cut_points,
+    validate_bible,
+    validate_chapter_plan,
+    validate_chapter_split,
+    validate_narration_text,
+    validate_scenes,
+    validate_story_text,
+    word_range,
+)
+from explainer_video.renderer import (
+    animation_frames,
+    fit_image,
+    read_color_image,
+    read_depth_map,
+)
+from explainer_video.tts import TTSClient, TTSJobResult, TTSJobSubmission
+from explainer_video.video import encode_mp4
 
 
-PROJECT_SCHEMA_VERSION = 2
+PROJECT_SCHEMA_VERSION = 3
+MAX_RETRIES = 3
 PROJECT_SLUG_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
 
 
 def project_path(projects_dir: Path, project_id: str) -> Path:
     if not PROJECT_SLUG_PATTERN.fullmatch(project_id):
-        raise ValueError(
-            "Project ID must use lowercase letters, numbers, and hyphens."
-        )
+        raise ValueError("Project ID must use lowercase letters, numbers, and hyphens.")
     return projects_dir / project_id
 
 
@@ -44,8 +77,6 @@ class GemmaProject:
     path: Path
     metadata: dict[str, Any]
     messages: list[dict[str, str]]
-    story: str | None
-    story_bible: dict[str, Any] | None
     settings: Settings
 
     @classmethod
@@ -53,38 +84,57 @@ class GemmaProject:
         cls,
         settings: Settings,
         project_id: str,
-        topic: str,
+        title: str,
         target_minutes: float,
+        *,
+        mode: str = "documentary",
+        style_hint: str = "none",
     ) -> GemmaProject:
         path = project_path(settings.gemma_projects_dir, project_id)
         if path.exists():
             raise FileExistsError(f"Gemma project already exists: {project_id}")
-        if not topic.strip():
-            raise ValueError("Project topic cannot be empty.")
-        chapter_targets = expected_chapter_minutes(target_minutes)
-        path.mkdir(parents=True)
-        (path / "03_raw_chapters").mkdir()
-        (path / "04_voiceover_chapters").mkdir()
-
+        if not title.strip():
+            raise ValueError("Project title cannot be empty.")
+        if mode not in MODES:
+            raise ValueError("Mode must be documentary, story, fiction, or what_if.")
+        if not math.isfinite(float(target_minutes)) or target_minutes <= 0:
+            raise ValueError("Target runtime must be a positive finite number.")
+        targets = size_vars(float(target_minutes), settings.gemma_words_per_minute)
         metadata = {
             "schema_version": PROJECT_SCHEMA_VERSION,
             "project_id": project_id,
-            "topic": topic.strip(),
-            "target_minutes": round(float(target_minutes), 2),
-            "chapter_targets_minutes": chapter_targets,
+            "title": title.strip(),
+            "mode": mode,
+            "style_hint": style_hint.strip() or "none",
+            "target_minutes": targets["TARGET_MINUTES"],
+            "words_per_minute": settings.gemma_words_per_minute,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
-        project = cls(
+        brief = _brief_from_metadata(metadata, targets)
+        path.mkdir(parents=True)
+        try:
+            (path / "00_research.txt").write_text("", encoding="utf-8")
+            for directory in (
+                "03_chapter_stories",
+                "05_narration",
+                "06_scenes",
+                "08_scene_assets",
+            ):
+                (path / directory).mkdir()
+            _atomic_write_json(path / "project.json", metadata)
+            _atomic_write_json(path / "00_brief.json", brief)
+            _atomic_write_json(
+                path / "messages.json",
+                [{"role": "system", "content": STORY_SYSTEM_PROMPT}],
+            )
+        except OSError:
+            raise
+        return cls(
             path=path,
             metadata=metadata,
             messages=[{"role": "system", "content": STORY_SYSTEM_PROMPT}],
-            story=None,
-            story_bible=None,
             settings=settings,
         )
-        project._save_metadata()
-        project._save_messages()
-        return project
 
     @classmethod
     def load(cls, settings: Settings, project_id: str) -> GemmaProject:
@@ -94,332 +144,463 @@ class GemmaProject:
         metadata = _read_json_object(path / "project.json")
         if metadata.get("schema_version") != PROJECT_SCHEMA_VERSION:
             raise ValueError(
-                f"Unsupported project schema in {path / 'project.json'}."
+                f"Project {project_id} uses an older or unsupported schema. "
+                "Its files were left untouched; create a new project for this workflow."
             )
         if metadata.get("project_id") != project_id:
             raise ValueError("Project ID does not match the project folder.")
-        if not isinstance(metadata.get("topic"), str) or not metadata["topic"].strip():
-            raise ValueError("Project metadata must contain a non-empty topic.")
-        target_minutes = metadata.get("target_minutes")
-        if isinstance(target_minutes, bool) or not isinstance(
-            target_minutes, (int, float)
+        if not isinstance(metadata.get("title"), str) or not metadata["title"].strip():
+            raise ValueError("Project metadata must contain a non-empty title.")
+        if metadata.get("mode") not in MODES:
+            raise ValueError("Project metadata contains an unsupported mode.")
+        minutes = metadata.get("target_minutes")
+        wpm = metadata.get("words_per_minute")
+        if (
+            isinstance(minutes, bool)
+            or not isinstance(minutes, (int, float))
+            or not math.isfinite(float(minutes))
+            or float(minutes) <= 0
         ):
-            raise ValueError("Project metadata target_minutes must be numeric.")
-        expected_targets = expected_chapter_minutes(float(target_minutes))
-        if metadata.get("chapter_targets_minutes") != expected_targets:
-            raise ValueError("Project chapter targets do not match its target runtime.")
-
+            raise ValueError("Project target runtime must be positive and finite.")
+        if (
+            isinstance(wpm, bool)
+            or not isinstance(wpm, (int, float))
+            or not math.isfinite(float(wpm))
+            or float(wpm) <= 0
+        ):
+            raise ValueError("Project words_per_minute must be positive and finite.")
+        brief = _read_json_object(path / "00_brief.json")
+        expected_targets = size_vars(float(minutes), float(wpm))
+        if brief != _brief_from_metadata(metadata, expected_targets):
+            raise ValueError("Saved brief does not match the project settings.")
+        if not (path / "00_research.txt").is_file():
+            raise FileNotFoundError(f"Project research file is missing: {path / '00_research.txt'}")
         messages = _read_messages(path / "messages.json")
-        story_path = path / "01_full_story.md"
-        story = validate_full_story(story_path.read_text(encoding="utf-8")) if (
-            story_path.is_file()
-        ) else None
-        bible_path = path / "02_story_bible.json"
-        story_bible = _read_json_object(bible_path) if bible_path.is_file() else None
-        if story_bible is not None:
-            if story is None:
-                raise ValueError("Story Bible exists but the full story is missing.")
-            validate_story_bible(story_bible, float(target_minutes))
-        return cls(
-            path=path,
-            metadata=metadata,
-            messages=messages,
-            story=story,
-            story_bible=story_bible,
-            settings=settings,
+        project = cls(path=path, metadata=metadata, messages=messages, settings=settings)
+        project._validate_saved_artifacts()
+        return project
+
+    @property
+    def title(self) -> str:
+        return str(self.metadata["title"])
+
+    @property
+    def target_minutes(self) -> float:
+        return float(self.metadata["target_minutes"])
+
+    @property
+    def targets(self) -> dict[str, Any]:
+        return size_vars(
+            self.target_minutes, float(self.metadata["words_per_minute"])
         )
 
-    def generate_full_story(self, client: GemmaClient) -> str:
-        if self.story is not None:
-            raise FileExistsError("This project already has a full story.")
-        target_minutes = float(self.metadata["target_minutes"])
-        chapter_targets = self.metadata["chapter_targets_minutes"]
-        prompt = (
-            "Write the complete, finished story for this explainer-video project. "
-            "This is the first production stage: write the full narrative before "
-            "creating its Story Bible or breaking it into visual scenes.\n"
-            f"Topic: {self.metadata['topic']}\n"
-            f"Target runtime: {target_minutes:g} minutes\n"
-            f"Story parts and target minutes: {json.dumps(chapter_targets)}\n\n"
-            "Write polished, coherent prose with a clear title and labeled chapter "
-            "sections matching those parts. Complete the full beginning-to-ending "
-            "narrative, including the resolution; do not return an outline, a Story "
-            "Bible, scene descriptions, image prompts, or voiceover fragments. Keep "
-            "the events and character details consistent throughout. Aim for roughly "
-            f"{round(target_minutes * 145)} words overall, adjusting naturally for "
-            "the topic and runtime."
-        )
-        reply = self._send(client, prompt)
-        if reply.finish_reason == "length":
-            raise GemmaValidationError(
-                "Gemma stopped at the output-token limit; the incomplete story was "
-                "not saved. Increase GEMMA_MAX_TOKENS and run generate-story again."
+    def generate_story(self, client: GemmaClient) -> str:
+        story_path = self.path / "01_story.md"
+        if story_path.exists():
+            raise FileExistsError("This project already has an accepted story.")
+        research = (self.path / "00_research.txt").read_text(encoding="utf-8").strip()
+        if not research:
+            raise ValueError(
+                "Add your validated research to 00_research.txt before generating the story."
             )
-        story = validate_full_story(reply.content)
-        _atomic_write_text(self.path / "01_full_story.md", story + "\n")
-        self.story = story
+        values = {
+            **mode_vars(self.metadata["mode"]),
+            **self.targets,
+            "TITLE": self.title,
+            "RESEARCH": research,
+        }
+        prompt = _stage_user_prompt("story", values)
+        story = self._generate_text(
+            client,
+            prompt,
+            stage="story",
+            target_words=int(self.targets["STORY_TARGET_WORDS"]),
+            tolerance=0.15,
+        )
+        _atomic_write_text(story_path, story + "\n")
         return story
 
-    def create_story_bible(self, client: GemmaClient) -> dict[str, Any]:
-        if self.story is None:
-            raise ValueError("Generate the complete story before its Story Bible.")
-        if self.story_bible is not None:
-            raise FileExistsError("This project already has a Story Bible.")
-        target_minutes = float(self.metadata["target_minutes"])
-        chapter_targets = self.metadata["chapter_targets_minutes"]
-        prompt = (
-            "Extract the master Story Bible from the complete story already included "
-            "in this conversation. Do not change its plot, invent contradictory "
-            "facts, or write new story scenes.\n"
-            f"Required chapter target minutes, in order: {chapter_targets}\n"
-            "Follow the supplied JSON Schema exactly. Include one chapter outline "
-            "for each target and preserve the story's chronological order. Each "
-            "chapter needs plot_beats that cover its complete portion of the story. "
-            "For characters, use sequential IDs such as CHAR_1_MARCUS and CHAR_2_ELENA; "
-            "the uppercase suffix must match the name, and numbering starts at 1. "
-            "Keep each visual_lock focused on stable identity traits and consistent "
-            "illustration details. Use sequential setting IDs such as SET_1_ROOFTOP. "
-            "The global_art_style must be suitable for consistent 16:9 explainer art. "
-            f"Use the exact target_minutes values {chapter_targets} (runtime "
-            f"{target_minutes:g} minutes)."
-        )
-
-        def validate(payload: dict[str, Any]) -> dict[str, Any]:
-            return validate_story_bible(payload, target_minutes)
-
-        bible = self._request_structured(
+    def generate_bible(self, client: GemmaClient) -> dict[str, Any]:
+        story = self._load_story()
+        values = {
+            "TITLE": self.title,
+            "STYLE_HINT": self.metadata["style_hint"],
+            "STORY": story,
+        }
+        prompt = _stage_user_prompt("bible", values)
+        bible = self._request_json(
             client,
             prompt,
+            stage="bible",
             schema_name="gemma_story_bible",
-            schema=STORY_BIBLE_SCHEMA,
-            validator=validate,
+            schema=BIBLE_SCHEMA,
+            validator=validate_bible,
         )
-        _atomic_write_json(self.path / "02_story_bible.json", bible)
-        self.story_bible = bible
+        _atomic_write_json(self.path / "02_bible.json", bible)
         return bible
 
-    def send_chat(self, client: GemmaClient, user_message: str) -> ChatReply:
-        if not user_message.strip():
-            raise ValueError("Chat message cannot be empty.")
-        return self._send(client, user_message.strip())
-
-    def generate_next_chapter(self, client: GemmaClient) -> dict[str, Any] | None:
-        if self.story is None:
-            raise ValueError("Generate the full story before generating chapters.")
-        if self.story_bible is None:
-            raise ValueError("Generate the Story Bible before generating chapters.")
-        targets = self.metadata["chapter_targets_minutes"]
-        existing = self._load_completed_chapters()
-        next_num = next(
-            (number for number in range(1, len(targets) + 1) if number not in existing),
-            None,
-        )
-        if next_num is None:
-            return None
-
-        chapter_minutes = float(targets[next_num - 1])
-        outline = self.story_bible["chapters"][next_num - 1]
-        previous_chapters = [existing[number] for number in sorted(existing)]
-        rolling_summary = [
-            item["chapter_summary_for_next"] for item in previous_chapters
-        ]
-        previous_tail = [
-            scene for item in previous_chapters for scene in item["scenes"][-2:]
-        ][-2:]
-        bible_context = {
-            "title": self.story_bible["title"],
-            "global_art_style": self.story_bible["global_art_style"],
-            "characters": self.story_bible["characters"],
-            "settings": self.story_bible["settings"],
+    def plan_chapters(self, client: GemmaClient) -> list[dict[str, str]]:
+        story = self._load_story()
+        self._load_bible()
+        if (self.path / "03_chapters.json").exists():
+            raise FileExistsError("This project already has an accepted chapter plan.")
+        values = {
+            **self.targets,
+            "TITLE": self.title,
+            "STORY": story,
         }
-        prompt = (
-            f"Create the visual scene breakdown for Chapter {next_num}. This is "
-            "scene generation only; narration will be generated in a later phase.\n"
-            f"Story Bible context: {json.dumps(bible_context, ensure_ascii=False)}\n"
-            f"Chapter outline: {json.dumps(outline, ensure_ascii=False)}\n"
-            f"Chapter target: {chapter_minutes:g} minutes.\n"
-            f"Rolling summary of completed chapters: "
-            f"{json.dumps(rolling_summary, ensure_ascii=False)}\n"
-            f"Previous scene tail: {json.dumps(previous_tail, ensure_ascii=False)}\n\n"
-            "Return one JSON chapter object matching the supplied schema. Cover the "
-            "chapter's plot beats in order and end at its planned handoff. Use only "
-            "the Bible's character IDs and setting IDs. characters_present must "
-            "contain only characters visibly in that shot. image_prompt describes "
-            "only visible action, pose, composition, and scene-specific lighting or "
-            "color; Python adds the fixed character, setting, and art-style locks. "
-            "Do not include narration, text, captions, or lettering in image_prompt. "
-            "Do not redefine base character appearance or clothing there; use "
-            "state_override only for a deliberate temporary outfit or state change. "
-            "Use 4-10 seconds per scene, target roughly 30-38 scenes for a five-minute "
-            "chapter (scaled to runtime), and make their total target duration cover "
-            "the chapter. Include a concise chapter_summary_for_next."
+        prompt = _stage_user_prompt("chapters", values)
+        schema = dynamic_chapter_schema(
+            int(self.targets["MIN_CHAPTERS"]),
+            int(self.targets["MAX_CHAPTERS"]),
         )
 
         def validate(payload: dict[str, Any]) -> dict[str, Any]:
-            return validate_chapter_scenes(
+            validated, chapter_stories = validate_chapter_plan(
                 payload,
-                chapter_num=next_num,
-                chapter_minutes=chapter_minutes,
-                bible=self.story_bible or {},
+                story=story,
+                minimum_chapters=int(self.targets["MIN_CHAPTERS"]),
+                maximum_chapters=int(self.targets["MAX_CHAPTERS"]),
             )
+            self._pending_chapter_stories = chapter_stories
+            return validated
 
-        chapter = self._request_structured(
+        plan = self._request_json(
             client,
             prompt,
-            schema_name="gemma_chapter_scenes",
-            schema=CHAPTER_SCENES_SCHEMA,
+            stage="chapters",
+            schema_name="gemma_chapter_plan",
+            schema=schema,
             validator=validate,
         )
-        _atomic_write_json(
-            self.path / "03_raw_chapters" / f"ch_{next_num:02d}.json", chapter
-        )
-        existing[next_num] = chapter
-        scenes = self._build_scene_manifest(existing)
-        _atomic_write_json(self.path / "03_scenes.json", scenes)
-        return {
-            "chapter": chapter,
-            "compiled_scenes": [
-                scene
-                for scene in scenes
-                if scene["chapter_num"] == next_num
-            ],
-        }
-
-    def generate_all_chapters(self, client: GemmaClient) -> list[dict[str, Any]]:
-        generated: list[dict[str, Any]] = []
-        while True:
-            result = self.generate_next_chapter(client)
-            if result is None:
-                return generated
-            generated.append(result)
-
-    def generate_next_voiceover(self, client: GemmaClient) -> dict[str, Any] | None:
-        if self.story is None or self.story_bible is None:
-            raise ValueError("Generate the full story and Story Bible first.")
-        chapters = self._load_completed_chapters()
-        chapter_count = len(self.metadata["chapter_targets_minutes"])
-        if len(chapters) != chapter_count:
-            raise ValueError(
-                "Generate every chapter's visual scenes before generating voiceover."
+        chapter_stories = getattr(self, "_pending_chapter_stories", None)
+        if not isinstance(chapter_stories, list):
+            raise GemmaValidationError("Validated chapter story slices are unavailable.")
+        _atomic_write_json(self.path / "03_chapters.json", plan)
+        for index, chapter in enumerate(chapter_stories, start=1):
+            _atomic_write_text(
+                self.path / "03_chapter_stories" / f"C{index:02d}.txt",
+                chapter["story"],
             )
-        scenes = self._build_scene_manifest(chapters)
-        voiceovers = self._load_voiceover_chapters(chapters, scenes)
-        next_num = next(
-            (number for number in range(1, chapter_count + 1) if number not in voiceovers),
-            None,
-        )
-        if next_num is None:
-            return None
+        return chapter_stories
 
-        chapter_scenes = [
-            scene for scene in scenes if scene["chapter_num"] == next_num
-        ]
-        outline = self.story_bible["chapters"][next_num - 1]
-        previous_voiceover = [
-            item
-            for number in sorted(voiceovers)
-            for item in voiceovers[number]["scene_voiceovers"]
-        ][-3:]
-        prompt_scenes = [
-            {
-                "scene_id": scene["scene_id"],
-                "target_sec": scene["target_sec"],
-                "setting_id": scene["setting_id"],
-                "characters_present": scene["characters_present"],
-                "image_prompt": scene["image_prompt"],
-            }
-            for scene in chapter_scenes
-        ]
-        prompt = (
-            f"Write the complete spoken voiceover for Chapter {next_num}, now that "
-            "all chapter visuals have been planned. This is a separate voiceover "
-            "phase; do not change, repeat, or return image prompts.\n"
-            f"Chapter outline: {json.dumps(outline, ensure_ascii=False)}\n"
-            f"Ordered visual scenes to narrate: "
-            f"{json.dumps(prompt_scenes, ensure_ascii=False)}\n"
-            f"Voiceover immediately before this chapter: "
-            f"{json.dumps(previous_voiceover, ensure_ascii=False)}\n\n"
-            "Return one JSON object matching the supplied schema. Include exactly "
-            "one non-empty voiceover for every listed scene_id, in exactly the same "
-            "order, with no missing, duplicate, or extra IDs. Write natural, "
-            "connected narration that follows the story and describes what the "
-            "audience should understand, not merely what is already visible. Keep "
-            "continuity with the prior voiceover. Aim for about 2.5 spoken words per "
-            "scene target second, allowing natural variation. Return only these "
-            "scene-mapped spoken words; no stage directions, timing, or image text."
+    def generate_narration(self, client: GemmaClient) -> str:
+        narration_path = self.path / "04_full_script.txt"
+        if narration_path.exists():
+            raise FileExistsError("This project already has accepted narration.")
+        story = self._load_story()
+        bible = self._load_bible()
+        plan = self._load_chapter_plan()
+        chapter_stories = self._load_chapter_stories(plan)
+        del chapter_stories
+        names = format_names(bible)
+        chapters = format_chapters_list(plan["chapters"])
+        values = {
+            **mode_vars(self.metadata["mode"]),
+            **self.targets,
+            "TITLE": self.title,
+            "NAME_LIST": names,
+            "CHAPTERS_LIST": chapters,
+            "STORY": story,
+        }
+        prompt = _stage_user_prompt("narration", values)
+        narration = self._generate_text(
+            client,
+            prompt,
+            stage="narration",
+            target_words=int(self.targets["NARRATION_TARGET_WORDS"]),
+            tolerance=0.10,
         )
-        expected_ids = [scene["scene_id"] for scene in chapter_scenes]
+        _atomic_write_text(narration_path, narration + "\n")
+        return narration
+
+    def split_narration(
+        self,
+        client: GemmaClient,
+        *,
+        tts_client: TTSClient | None = None,
+    ) -> list[str]:
+        script = self._load_narration()
+        plan = self._load_chapter_plan()
+        chapter_stories = self._load_chapter_stories(plan)
+        if tts_client is not None:
+            self.start_tts(tts_client)
+        if (self.path / "04_chapter_split.json").exists():
+            raise FileExistsError("This project already has an accepted narration split.")
+        values = {
+            "FULL_SCRIPT": script,
+            "CHAPTER_STORIES": format_chapter_stories(chapter_stories),
+            "CHAPTER_COUNT": len(plan["chapters"]),
+        }
+        prompt = _stage_user_prompt("split", values)
+        chapter_texts: list[str] = []
 
         def validate(payload: dict[str, Any]) -> dict[str, Any]:
-            return validate_voiceover_chapter(
+            validated, slices = validate_chapter_split(
                 payload,
-                chapter_num=next_num,
-                expected_scene_ids=expected_ids,
+                script=script,
+                chapter_count=len(plan["chapters"]),
             )
+            chapter_texts[:] = slices
+            return validated
 
-        result = self._request_structured(
+        split = self._request_json(
             client,
             prompt,
-            schema_name="gemma_scene_voiceover",
-            schema=VOICEOVER_SCHEMA,
+            stage="split",
+            schema_name="gemma_narration_chapter_split",
+            schema=CHAPTER_SPLIT_SCHEMA,
             validator=validate,
         )
-        _atomic_write_json(
-            self.path / "04_voiceover_chapters" / f"ch_{next_num:02d}.json",
-            result,
-        )
-        voiceovers[next_num] = result
-        if len(voiceovers) == chapter_count:
-            self._save_full_voiceover(scenes, voiceovers)
-        return result
+        if len(chapter_texts) != len(plan["chapters"]):
+            raise GemmaValidationError("Validated narration chapter slices are unavailable.")
+        _atomic_write_json(self.path / "04_chapter_split.json", split)
+        for index, text in enumerate(chapter_texts, start=1):
+            _atomic_write_text(
+                self.path / "05_narration" / f"C{index:02d}.txt",
+                text,
+            )
+        return chapter_texts
 
-    def generate_all_voiceovers(self, client: GemmaClient) -> list[dict[str, Any]]:
-        generated: list[dict[str, Any]] = []
+    def generate_scene_chapter(
+        self, client: GemmaClient
+    ) -> dict[str, Any] | None:
+        bible = self._load_bible()
+        plan = self._load_chapter_plan()
+        narration_chapters = self._load_narration_chapters(plan)
+        story_chapters = self._load_chapter_stories(plan)
+        completed = self._load_scene_chapters(plan, bible, narration_chapters)
+        next_index = next(
+            (
+                index
+                for index in range(1, len(plan["chapters"]) + 1)
+                if index not in completed
+            ),
+            None,
+        )
+        if next_index is None:
+            return None
+
+        previous_scenes = [
+            scene
+            for index in sorted(completed)
+            for scene in completed[index]["scenes"]
+        ]
+        previous_scene = previous_scenes[-1] if previous_scenes else None
+        chapter = plan["chapters"][next_index - 1]
+        values = {
+            **mode_vars(self.metadata["mode"]),
+            "CHAPTER_INDEX": next_index,
+            "CHAPTER_COUNT": len(plan["chapters"]),
+            "CHAPTER_TITLE": chapter["title"],
+            "BIBLE_JSON": json.dumps(bible, ensure_ascii=False, indent=2),
+            "PREVIOUS_SCENE": format_previous_scene(previous_scene),
+            "CHAPTER_STORY": story_chapters[next_index - 1]["story"],
+            "CHAPTER_NARRATION": narration_chapters[next_index - 1],
+            "SETTING_IDS": format_ids([item["id"] for item in bible["settings"]]),
+            "CHARACTER_IDS": format_ids(
+                [item["id"] for item in bible["characters"]]
+            ),
+        }
+        prompt = _stage_user_prompt("scenes", values)
+        last_payload: dict[str, Any] | None = None
+        last_error: GemmaValidationError | None = None
+        request_prompt = prompt
+        for attempt in range(MAX_RETRIES + 1):
+            reply = self._send(
+                client,
+                request_prompt,
+                temperature=STAGES["scenes"]["temperature"],
+            )
+            try:
+                if reply.finish_reason == "length":
+                    raise GemmaValidationError(
+                        f"Chapter {next_index} scene JSON was truncated."
+                    )
+                payload = parse_json_response(reply.content)
+                last_payload = payload
+                validate_scenes(
+                    payload,
+                    narration=narration_chapters[next_index - 1],
+                    bible=bible,
+                    chapter_num=next_index,
+                )
+                return self._save_scene_chapter(next_index, payload, completed)
+            except GemmaValidationError as exc:
+                last_error = exc
+                if attempt < MAX_RETRIES:
+                    request_prompt = self._scene_repair_prompt(
+                        exc, next_index, attempt
+                    )
+
+        if (
+            last_payload is not None
+            and last_error is not None
+            and "exactly cover its narration" in str(last_error)
+        ):
+            repaired = restore_scene_cut_points(
+                last_payload, narration_chapters[next_index - 1]
+            )
+            validate_scenes(
+                repaired,
+                narration=narration_chapters[next_index - 1],
+                bible=bible,
+                chapter_num=next_index,
+            )
+            return self._save_scene_chapter(next_index, repaired, completed)
+        if last_error is None:
+            raise GemmaValidationError("Gemma scenes could not be validated.")
+        raise GemmaValidationError(
+            f"Chapter {next_index} scene generation failed after "
+            f"{MAX_RETRIES} retries: {last_error}"
+        ) from last_error
+
+    def generate_all_scene_chapters(self, client: GemmaClient) -> list[dict[str, Any]]:
+        generated = []
         while True:
-            result = self.generate_next_voiceover(client)
-            if result is None:
+            chapter = self.generate_scene_chapter(client)
+            if chapter is None:
                 return generated
-            generated.append(result)
+            generated.append(chapter)
 
     def compile_prompts(self) -> list[dict[str, Any]]:
-        if self.story_bible is None:
-            raise ValueError("Generate the Story Bible before compiling image prompts.")
-        chapters = self._load_completed_chapters()
-        chapter_count = len(self.metadata["chapter_targets_minutes"])
-        if len(chapters) != chapter_count:
-            raise ValueError("Generate all visual scene chapters first.")
-        scenes = self._build_scene_manifest(chapters)
-        voiceovers = self._load_voiceover_chapters(chapters, scenes)
-        if len(voiceovers) != chapter_count:
-            raise ValueError("Generate the complete scene-matched voiceover first.")
-        voiceover_by_id = {
-            item["scene_id"]: item["voiceover"]
-            for number in sorted(voiceovers)
-            for item in voiceovers[number]["scene_voiceovers"]
-        }
-        merged_scenes = [
-            {**scene, "voiceover": voiceover_by_id[scene["scene_id"]]}
-            for scene in scenes
-        ]
-        compiled = compile_image_prompts(self.story_bible, merged_scenes)
-        _atomic_write_json(self.path / "05_image_prompts.json", compiled)
+        bible = self._load_bible()
+        plan = self._load_chapter_plan()
+        narration_chapters = self._load_narration_chapters(plan)
+        scene_chapters = self._load_scene_chapters(
+            plan, bible, narration_chapters, require_all=True
+        )
+        manifest = self._build_scene_manifest(scene_chapters)
+        compiled = compile_image_prompts(bible, manifest)
+        _atomic_write_json(self.path / "07_image_prompts.json", compiled)
         return compiled
 
-    def generate_voiceover_audio(
+    def generate_scene_assets(
+        self, client: ServiceClient | None = None
+    ) -> list[dict[str, str]]:
+        settings = self.settings
+        settings.validate()
+        service = client or ServiceClient(settings)
+        prompts = self.compile_prompts()
+        assets_root = self.path / "08_scene_assets"
+        assets_root.mkdir(exist_ok=True)
+        completed: list[dict[str, str]] = []
+
+        for scene in prompts:
+            asset_id = f"C{scene['chapter_index']:02d}_{scene['scene_id']}"
+            scene_dir = assets_root / asset_id
+            source_path = scene_dir / "source.png"
+            depth_path = scene_dir / "depth.png"
+            video_path = scene_dir / "reveal.mp4"
+            if scene_dir.exists():
+                if all(path.is_file() for path in (source_path, depth_path, video_path)):
+                    completed.append(
+                        {
+                            "scene_id": scene["scene_id"],
+                            "chapter_index": str(scene["chapter_index"]),
+                            "source_path": str(source_path.relative_to(self.path)),
+                            "depth_path": str(depth_path.relative_to(self.path)),
+                            "video_path": str(video_path.relative_to(self.path)),
+                        }
+                    )
+                    continue
+                raise FileExistsError(
+                    f"Scene asset folder is incomplete and will not be overwritten: "
+                    f"{scene_dir}"
+                )
+
+            with tempfile.TemporaryDirectory(
+                prefix=f".{asset_id}-", dir=assets_root
+            ) as temporary:
+                temporary_dir = Path(temporary)
+                source_bytes = service.generate_image(scene["final_image_prompt"])
+                color_bgr = fit_image(
+                    read_color_image(source_bytes), settings.width, settings.height
+                )
+                source_ok, encoded_source = cv2.imencode(".png", color_bgr)
+                if not source_ok:
+                    raise RuntimeError(
+                        f"Could not encode the normalized source for {asset_id}."
+                    )
+                source_png = encoded_source.tobytes()
+                (temporary_dir / "source.png").write_bytes(source_png)
+
+                depth_bytes = service.estimate_depth(
+                    source_png, f"{asset_id}.png"
+                )
+                depth_u8 = read_depth_map(
+                    depth_bytes, settings.width, settings.height
+                )
+                depth_ok, encoded_depth = cv2.imencode(".png", depth_u8)
+                if not depth_ok:
+                    raise RuntimeError(
+                        f"Could not encode the normalized depth map for {asset_id}."
+                    )
+                (temporary_dir / "depth.png").write_bytes(encoded_depth.tobytes())
+
+                frames = animation_frames(
+                    color_bgr,
+                    depth_u8,
+                    depth_threshold=settings.depth_threshold,
+                    depth_invert=settings.depth_invert,
+                    brush_radius=settings.brush_radius,
+                    brush_stride=settings.brush_stride,
+                    points_per_frame=settings.points_per_frame,
+                    morphology_kernel=settings.morphology_kernel,
+                    drawing_frames=max(
+                        2, round(settings.drawing_duration_seconds * settings.fps)
+                    ),
+                    drawing_region_count=settings.drawing_region_count,
+                    bw_hold_frames=settings.bw_hold_frames,
+                    color_wipe_frames=settings.color_wipe_frames,
+                    final_hold_frames=settings.final_hold_frames,
+                )
+                encode_mp4(
+                    frames,
+                    temporary_dir / "reveal.mp4",
+                    settings.width,
+                    settings.height,
+                    settings.fps,
+                )
+                os.replace(temporary_dir, scene_dir)
+
+            completed.append(
+                {
+                    "scene_id": scene["scene_id"],
+                    "chapter_index": str(scene["chapter_index"]),
+                    "source_path": str(source_path.relative_to(self.path)),
+                    "depth_path": str(depth_path.relative_to(self.path)),
+                    "video_path": str(video_path.relative_to(self.path)),
+                }
+            )
+        return completed
+
+    def send_chat(self, client: GemmaClient, message: str) -> ChatReply:
+        if not message.strip():
+            raise ValueError("Chat message cannot be empty.")
+        return self._send(client, message.strip())
+
+    def start_tts(
         self,
         client: TTSClient,
         *,
         on_job_created: Callable[[str, float, int], None] | None = None,
-        on_status: Callable[[dict[str, object]], None] | None = None,
-    ) -> TTSJobResult:
-        if not self.status()["full_voiceover_ready"]:
-            raise ValueError(
-                "Generate and validate the complete scene-mapped voiceover first."
-            )
-        script_path = self.path / "04_full_voiceover_script.txt"
-        job_path = self.path / "06_tts_job.json"
+    ) -> TTSJobSubmission:
+        script_path = self.path / "04_full_script.txt"
+        if not script_path.is_file():
+            raise ValueError("Generate the complete narration before starting TTS.")
+        job_path = self.path / "05_tts_job.json"
+        if job_path.is_file():
+            saved = _read_json_object(job_path)
+            status = saved.get("status")
+            if status in {"queued", "running", "completed"}:
+                return _submission_from_saved(saved)
+            if status == "failed":
+                raise ValueError(
+                    "The saved TTS job failed; inspect 05_tts_job.json before starting another."
+                )
 
-        def persist_job_created(job_id: str, wait_seconds: float, words: int) -> None:
+        def persist_created(job_id: str, wait_seconds: float, words: int) -> None:
             _atomic_write_json(
                 job_path,
                 {
@@ -432,55 +613,45 @@ class GemmaProject:
             if on_job_created is not None:
                 on_job_created(job_id, wait_seconds, words)
 
-        def persist_status(status: dict[str, object]) -> None:
-            job_id = status.get("job_id")
-            current = (
-                _read_json_object(job_path)
-                if job_path.is_file()
-                else {"job_id": job_id}
-            )
-            current["status"] = status.get("status", "unknown")
-            if isinstance(status.get("error"), str):
-                current["error"] = status["error"]
-            _atomic_write_json(job_path, current)
-            if on_status is not None:
-                on_status(status)
-
-        existing_job = (
-            _read_json_object(job_path) if job_path.is_file() else {}
+        submission = client.submit_file(
+            script_path,
+            on_job_created=persist_created,
+            on_status=lambda status: self._update_tts_status(status),
         )
-        existing_status = existing_job.get("status")
-        if existing_status == "completed" and self._tts_audio_ready():
-            raise FileExistsError("This project already has completed TTS audio.")
-        if existing_status in {"queued", "running", "completed"}:
-            job_id = existing_job.get("job_id")
-            if not isinstance(job_id, str) or not job_id:
-                raise ValueError("Saved TTS job is missing its job ID.")
-            words = existing_job.get("word_count")
-            if isinstance(words, bool) or not isinstance(words, int) or words < 1:
-                words = len(script_path.read_text(encoding="utf-8").split())
-            estimated_wait = existing_job.get("estimated_wait_seconds")
-            if (
-                isinstance(estimated_wait, bool)
-                or not isinstance(estimated_wait, (int, float))
-                or estimated_wait < 0
-            ):
-                estimated_wait = 0.0
-            if on_job_created is not None:
-                on_job_created(job_id, float(estimated_wait), words)
-            result = client.resume_job(
-                job_id,
-                word_count=words,
-                estimated_wait_seconds=float(estimated_wait),
-                on_status=persist_status,
-            )
-        else:
-            result = client.generate_from_file(
-                script_path,
-                on_job_created=persist_job_created,
-                on_status=persist_status,
-            )
-        output_dir = self.path / "06_tts"
+        _atomic_write_json(
+            job_path,
+            {
+                "job_id": submission.job_id,
+                "status": submission.status,
+                "word_count": submission.word_count,
+                "estimated_wait_seconds": submission.estimated_wait_seconds,
+            },
+        )
+        return submission
+
+    def collect_tts(self, client: TTSClient) -> TTSJobResult:
+        job_path = self.path / "05_tts_job.json"
+        if not job_path.is_file():
+            raise ValueError("No TTS job has been submitted for this project.")
+        saved = _read_json_object(job_path)
+        job_id = saved.get("job_id")
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("Saved TTS job is missing its job ID.")
+        if self._tts_audio_ready():
+            raise FileExistsError("This project already has downloaded TTS audio.")
+        word_count = saved.get("word_count")
+        if isinstance(word_count, bool) or not isinstance(word_count, int):
+            word_count = count_words(self._load_narration())
+        wait_seconds = saved.get("estimated_wait_seconds", 0.0)
+        if isinstance(wait_seconds, bool) or not isinstance(wait_seconds, (int, float)):
+            wait_seconds = 0.0
+        result = client.resume_job(
+            job_id,
+            word_count=word_count,
+            estimated_wait_seconds=float(wait_seconds),
+            on_status=self._update_tts_status,
+        )
+        output_dir = self.path / "05_tts"
         wav_path = output_dir / f"voiceover_{result.job_id}.wav"
         srt_path = output_dir / f"voiceover_{result.job_id}.srt"
         _atomic_write_bytes(wav_path, result.wav_bytes)
@@ -490,51 +661,257 @@ class GemmaProject:
             {
                 "job_id": result.job_id,
                 "status": "completed",
-                "chunks": result.chunks,
                 "word_count": result.word_count,
                 "estimated_wait_seconds": result.estimated_wait_seconds,
+                "chunks": result.chunks,
                 "wav_path": str(wav_path.relative_to(self.path)),
                 "srt_path": str(srt_path.relative_to(self.path)),
             },
         )
         return result
 
-    def _request_structured(
+    def run_workflow(
         self,
         client: GemmaClient,
-        prompt: str,
         *,
+        tts_client: TTSClient | None = None,
+    ) -> list[dict[str, Any]]:
+        if not (self.path / "01_story.md").is_file():
+            self.generate_story(client)
+        if not (self.path / "02_bible.json").is_file():
+            self.generate_bible(client)
+        if not (self.path / "03_chapters.json").is_file():
+            self.plan_chapters(client)
+        if not (self.path / "04_full_script.txt").is_file():
+            self.generate_narration(client)
+        if not (self.path / "04_chapter_split.json").is_file():
+            self.split_narration(client, tts_client=tts_client)
+        self.generate_all_scene_chapters(client)
+        return self.compile_prompts()
+
+    def status(self) -> dict[str, Any]:
+        story_ready = (self.path / "01_story.md").is_file()
+        bible_ready = (self.path / "02_bible.json").is_file()
+        chapters_ready = (self.path / "03_chapters.json").is_file()
+        narration_ready = (self.path / "04_full_script.txt").is_file()
+        split_ready = (self.path / "04_chapter_split.json").is_file()
+        plan_count = 0
+        scene_count = 0
+        if chapters_ready:
+            plan_count = len(self._load_chapter_plan()["chapters"])
+        if chapters_ready and bible_ready and split_ready:
+            scene_count = len(
+                self._build_scene_manifest(
+                    self._load_scene_chapters(
+                        self._load_chapter_plan(),
+                        self._load_bible(),
+                        self._load_narration_chapters(self._load_chapter_plan()),
+                    )
+                )
+            )
+        scene_chapters = len(list((self.path / "06_scenes").glob("C[0-9][0-9].json")))
+        assets_root = self.path / "08_scene_assets"
+        asset_directories = [
+            path for path in assets_root.iterdir() if path.is_dir()
+        ] if assets_root.is_dir() else []
+        assets_complete = sum(
+            all((path / name).is_file() for name in ("source.png", "depth.png", "reveal.mp4"))
+            for path in asset_directories
+        )
+        job_path = self.path / "05_tts_job.json"
+        tts_job = _read_json_object(job_path) if job_path.is_file() else {}
+        tts_ready = self._tts_audio_ready()
+        prompts_ready = (self.path / "07_image_prompts.json").is_file()
+        if not story_ready:
+            next_stage = "generate-story"
+        elif not bible_ready:
+            next_stage = "generate-bible"
+        elif not chapters_ready:
+            next_stage = "plan-chapters"
+        elif not narration_ready:
+            next_stage = "generate-narration"
+        elif not split_ready:
+            next_stage = "split-narration"
+        elif scene_chapters < plan_count:
+            next_stage = "generate-scenes"
+        elif not prompts_ready:
+            next_stage = "compile-prompts"
+        elif assets_complete < scene_count:
+            next_stage = "generate-scene-assets"
+        elif not tts_ready:
+            next_stage = "collect-tts" if tts_job.get("job_id") else "start-tts"
+        else:
+            next_stage = "complete"
+        return {
+            "project_id": self.metadata["project_id"],
+            "title": self.title,
+            "mode": self.metadata["mode"],
+            "target_minutes": self.target_minutes,
+            "research_ready": bool(
+                (self.path / "00_research.txt").read_text(encoding="utf-8").strip()
+            ),
+            "story_ready": story_ready,
+            "bible_ready": bible_ready,
+            "chapter_plan_ready": chapters_ready,
+            "narration_ready": narration_ready,
+            "narration_split_ready": split_ready,
+            "chapters_total": plan_count,
+            "scene_chapters_complete": scene_chapters,
+            "scenes_total": scene_count,
+            "tts_job_status": tts_job.get("status"),
+            "tts_audio_ready": tts_ready,
+            "image_prompts_ready": prompts_ready,
+            "scene_assets_complete": assets_complete,
+            "scene_assets_total": scene_count,
+            "messages_saved": len(self.messages),
+            "next_stage": next_stage,
+        }
+
+    def _generate_text(
+        self,
+        client: GemmaClient,
+        initial_prompt: str,
+        *,
+        stage: str,
+        target_words: int,
+        tolerance: float,
+    ) -> str:
+        prompt = initial_prompt
+        last_error: GemmaValidationError | None = None
+        for attempt in range(MAX_RETRIES + 1):
+            reply = self._send(
+                client,
+                prompt,
+                temperature=STAGES[stage]["temperature"],
+            )
+            try:
+                text = self._complete_truncated_text(
+                    client,
+                    reply,
+                    stage=stage,
+                    deliverable="story" if stage == "story" else "narration script",
+                )
+                if stage == "story":
+                    return validate_story_text(text, target_words)
+                return validate_narration_text(text, target_words)
+            except GemmaValidationError as exc:
+                last_error = exc
+                if attempt < MAX_RETRIES:
+                    minimum, maximum = word_range(target_words, tolerance)
+                    retry_kind = "story_length" if stage == "story" else "narration_length"
+                    prompt = build_retry(
+                        retry_kind,
+                        ACTUAL_WORDS=count_words(reply.content),
+                        TARGET_WORDS=target_words,
+                        MIN_WORDS=minimum,
+                        MAX_WORDS=maximum,
+                    )
+        if last_error is None:
+            raise GemmaValidationError(f"{stage} generation failed without a response.")
+        raise GemmaValidationError(
+            f"{stage.title()} did not pass validation after {MAX_RETRIES} retries: "
+            f"{last_error}"
+        ) from last_error
+
+    def _complete_truncated_text(
+        self,
+        client: GemmaClient,
+        first_reply: ChatReply,
+        *,
+        stage: str,
+        deliverable: str,
+    ) -> str:
+        parts = [first_reply.content]
+        reply = first_reply
+        for _ in range(MAX_RETRIES):
+            if reply.finish_reason != "length":
+                return _join_continuations(parts)
+            continuation = build_retry(
+                "continuation",
+                DELIVERABLE=deliverable,
+            )
+            reply = self._send(
+                client,
+                continuation,
+                temperature=STAGES[stage]["temperature"],
+            )
+            parts.append(reply.content)
+        if reply.finish_reason == "length":
+            raise GemmaValidationError(
+                f"{deliverable.title()} remains truncated after {MAX_RETRIES} "
+                "continuation retries; it was not saved."
+            )
+        return _join_continuations(parts)
+
+    def _request_json(
+        self,
+        client: GemmaClient,
+        initial_prompt: str,
+        *,
+        stage: str,
         schema_name: str,
         schema: dict[str, Any],
         validator: Callable[[dict[str, Any]], dict[str, Any]],
     ) -> dict[str, Any]:
-        current_prompt = prompt
+        prompt = initial_prompt
         last_error: GemmaValidationError | None = None
-        for attempt in range(2):
+        for attempt in range(MAX_RETRIES + 1):
             reply = self._send(
                 client,
-                current_prompt,
+                prompt,
                 schema_name=schema_name,
                 schema=schema,
+                temperature=STAGES[stage]["temperature"],
             )
             try:
                 if reply.finish_reason == "length":
                     raise GemmaValidationError(
-                        "Gemma response reached its output-token limit."
+                        "Gemma JSON response was truncated by the endpoint."
                     )
                 payload = parse_json_response(reply.content)
                 return validator(payload)
             except GemmaValidationError as exc:
                 last_error = exc
-                if attempt == 0:
-                    current_prompt = (
-                        "Your previous response failed validation: "
-                        f"{exc}\nReturn a corrected complete JSON object matching "
-                        "the same schema. Do not omit any required information."
-                    )
+                if attempt < MAX_RETRIES:
+                    prompt = self._json_repair_prompt(stage, exc)
         if last_error is None:
-            raise GemmaValidationError("Gemma response could not be validated.")
-        raise last_error
+            raise GemmaValidationError(f"{stage} JSON response could not be validated.")
+        raise GemmaValidationError(
+            f"{stage.title()} JSON failed validation after {MAX_RETRIES} retries: "
+            f"{last_error}"
+        ) from last_error
+
+    def _json_repair_prompt(
+        self, stage: str, error: GemmaValidationError
+    ) -> str:
+        text = str(error)
+        anchor_match = re.search(r"(?:chapter|split chapter) (\d+)", text, re.IGNORECASE)
+        if "opening" in text.lower() and anchor_match:
+            prompt = build_retry(
+                "anchor",
+                CHAPTER_INDEX=anchor_match.group(1),
+                ANCHOR_ERROR=text,
+            )
+            return (
+                prompt
+                + "\nReturn the complete corrected JSON object for this stage."
+            )
+        return build_retry("json", VALIDATION_ERROR=text)
+
+    def _scene_repair_prompt(
+        self,
+        error: GemmaValidationError,
+        chapter_index: int,
+        attempt: int,
+    ) -> str:
+        detail = str(error)
+        if "exactly cover its narration" in detail:
+            return build_retry("scene_copy", VALIDATION_ERROR=detail)
+        if "word" in detail.lower() or "sentence" in detail.lower():
+            return build_retry("scene_size", VALIDATION_ERROR=detail)
+        if "character" in detail.lower() or "setting" in detail.lower() or "ID" in detail:
+            return build_retry("json", VALIDATION_ERROR=detail)
+        return build_retry("json", VALIDATION_ERROR=detail)
 
     def _send(
         self,
@@ -543,6 +920,7 @@ class GemmaProject:
         *,
         schema_name: str | None = None,
         schema: dict[str, Any] | None = None,
+        temperature: float | None = None,
     ) -> ChatReply:
         next_messages = [
             *self.messages,
@@ -552,162 +930,178 @@ class GemmaProject:
             next_messages,
             schema_name=schema_name,
             schema=schema,
+            temperature=temperature,
+            extra_body=GEMMA_EXTRA_BODY,
         )
         next_messages.append({"role": "assistant", "content": reply.content})
         self.messages = next_messages
         self._save_messages()
         return reply
 
-    def _load_completed_chapters(self) -> dict[int, dict[str, Any]]:
-        if self.story_bible is None:
-            return {}
-        completed: dict[int, dict[str, Any]] = {}
-        chapter_dir = self.path / "03_raw_chapters"
-        for number, chapter_minutes in enumerate(
-            self.metadata["chapter_targets_minutes"], start=1
-        ):
-            file_path = chapter_dir / f"ch_{number:02d}.json"
-            if not file_path.exists():
+    def _save_scene_chapter(
+        self,
+        chapter_index: int,
+        payload: dict[str, Any],
+        completed: dict[int, dict[str, Any]],
+    ) -> dict[str, Any]:
+        path = self.path / "06_scenes" / f"C{chapter_index:02d}.json"
+        _atomic_write_json(path, payload)
+        completed[chapter_index] = payload
+        manifest = self._build_scene_manifest(completed)
+        _atomic_write_json(self.path / "06_scenes_manifest.json", manifest)
+        return payload
+
+    def _load_story(self) -> str:
+        path = self.path / "01_story.md"
+        if not path.is_file():
+            raise ValueError("Generate the story before continuing.")
+        return validate_story_text(
+            path.read_text(encoding="utf-8"),
+            int(self.targets["STORY_TARGET_WORDS"]),
+        )
+
+    def _load_bible(self) -> dict[str, Any]:
+        path = self.path / "02_bible.json"
+        if not path.is_file():
+            raise ValueError("Generate the Story Bible before continuing.")
+        return validate_bible(_read_json_object(path))
+
+    def _load_chapter_plan(self) -> dict[str, Any]:
+        path = self.path / "03_chapters.json"
+        if not path.is_file():
+            raise ValueError("Generate the chapter plan before continuing.")
+        payload = _read_json_object(path)
+        validated, _ = validate_chapter_plan(
+            payload,
+            story=self._load_story(),
+            minimum_chapters=int(self.targets["MIN_CHAPTERS"]),
+            maximum_chapters=int(self.targets["MAX_CHAPTERS"]),
+        )
+        return validated
+
+    def _load_chapter_stories(
+        self, plan: dict[str, Any]
+    ) -> list[dict[str, str]]:
+        path = self.path / "01_story.md"
+        story = validate_story_text(
+            path.read_text(encoding="utf-8"),
+            int(self.targets["STORY_TARGET_WORDS"]),
+        )
+        _, computed = validate_chapter_plan(
+            plan,
+            story=story,
+            minimum_chapters=int(self.targets["MIN_CHAPTERS"]),
+            maximum_chapters=int(self.targets["MAX_CHAPTERS"]),
+        )
+        for index, chapter in enumerate(computed, start=1):
+            chapter_path = self.path / "03_chapter_stories" / f"C{index:02d}.txt"
+            if not chapter_path.is_file():
+                raise FileNotFoundError(f"Chapter story slice is missing: {chapter_path}")
+            saved = chapter_path.read_text(encoding="utf-8")
+            if saved != chapter["story"]:
+                raise ValueError(
+                    f"Saved story slice C{index:02d} does not match the accepted plan."
+                )
+        return computed
+
+    def _load_narration(self) -> str:
+        path = self.path / "04_full_script.txt"
+        if not path.is_file():
+            raise ValueError("Generate the full narration before continuing.")
+        return validate_narration_text(
+            path.read_text(encoding="utf-8"),
+            int(self.targets["NARRATION_TARGET_WORDS"]),
+        )
+
+    def _load_narration_chapters(
+        self, plan: dict[str, Any]
+    ) -> list[str]:
+        script = self._load_narration()
+        split_path = self.path / "04_chapter_split.json"
+        if not split_path.is_file():
+            raise ValueError("Split the accepted narration into chapters first.")
+        split, computed = validate_chapter_split(
+            _read_json_object(split_path),
+            script=script,
+            chapter_count=len(plan["chapters"]),
+        )
+        del split
+        for index, text in enumerate(computed, start=1):
+            chapter_path = self.path / "05_narration" / f"C{index:02d}.txt"
+            if not chapter_path.is_file():
+                raise FileNotFoundError(f"Narration slice is missing: {chapter_path}")
+            if chapter_path.read_text(encoding="utf-8") != text:
+                raise ValueError(
+                    f"Saved narration slice C{index:02d} does not match the split."
+                )
+        return computed
+
+    def _load_scene_chapters(
+        self,
+        plan: dict[str, Any],
+        bible: dict[str, Any],
+        narration_chapters: list[str],
+        *,
+        require_all: bool = False,
+    ) -> dict[int, dict[str, Any]]:
+        completed = {}
+        for index in range(1, len(plan["chapters"]) + 1):
+            path = self.path / "06_scenes" / f"C{index:02d}.json"
+            if not path.is_file():
                 continue
-            chapter = _read_json_object(file_path)
-            validate_chapter_scenes(
-                chapter,
-                chapter_num=number,
-                chapter_minutes=float(chapter_minutes),
-                bible=self.story_bible,
+            payload = _read_json_object(path)
+            validate_scenes(
+                payload,
+                narration=narration_chapters[index - 1],
+                bible=bible,
+                chapter_num=index,
             )
-            completed[number] = chapter
-        expected_numbers = list(range(1, len(completed) + 1))
-        if sorted(completed) != expected_numbers:
+            completed[index] = payload
+        if sorted(completed) != list(range(1, len(completed) + 1)):
             raise ValueError(
-                "Saved chapter files are not sequential; restore or remove the "
-                "incomplete chapter before continuing."
+                "Saved scene chapters are not sequential; restore or review the gap."
             )
+        if require_all and len(completed) != len(plan["chapters"]):
+            raise ValueError("Generate every chapter's scenes before compiling prompts.")
         return completed
 
     def _build_scene_manifest(
         self, chapters: dict[int, dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        scenes: list[dict[str, Any]] = []
-        for number in sorted(chapters):
-            for scene in chapters[number]["scenes"]:
-                scenes.append(
+        manifest = []
+        for chapter_index in sorted(chapters):
+            for scene in chapters[chapter_index]["scenes"]:
+                manifest.append(
                     {
-                        "scene_id": f"scene_{len(scenes) + 1:04d}",
-                        "chapter_num": number,
+                        "scene_id": f"S{len(manifest) + 1:03d}",
+                        "chapter_index": chapter_index,
                         **scene,
                     }
                 )
-        return scenes
+        return manifest
 
-    def _load_voiceover_chapters(
-        self,
-        chapters: dict[int, dict[str, Any]],
-        scenes: list[dict[str, Any]],
-    ) -> dict[int, dict[str, Any]]:
-        voiceover_dir = self.path / "04_voiceover_chapters"
-        loaded: dict[int, dict[str, Any]] = {}
-        for number in sorted(chapters):
-            file_path = voiceover_dir / f"ch_{number:02d}.json"
-            if not file_path.is_file():
-                continue
-            expected_ids = [
-                scene["scene_id"]
-                for scene in scenes
-                if scene["chapter_num"] == number
-            ]
-            voiceover_chapter = _read_json_object(file_path)
-            validate_voiceover_chapter(
-                voiceover_chapter,
-                chapter_num=number,
-                expected_scene_ids=expected_ids,
-            )
-            loaded[number] = voiceover_chapter
-        expected_numbers = list(range(1, len(loaded) + 1))
-        if sorted(loaded) != expected_numbers:
-            raise ValueError(
-                "Saved voiceover chapters are not sequential; restore or remove "
-                "the incomplete chapter before continuing."
-            )
-        return loaded
-
-    def _save_full_voiceover(
-        self,
-        scenes: list[dict[str, Any]],
-        voiceovers: dict[int, dict[str, Any]],
-    ) -> None:
-        voiceover_by_id = {
-            item["scene_id"]: item["voiceover"]
-            for number in sorted(voiceovers)
-            for item in voiceovers[number]["scene_voiceovers"]
-        }
-        mapped_scenes = [
-            {**scene, "voiceover": voiceover_by_id[scene["scene_id"]]}
-            for scene in scenes
-        ]
-        _atomic_write_json(self.path / "04_voiceover_scenes.json", mapped_scenes)
-        chapter_texts = []
-        for number in sorted(voiceovers):
-            chapter_texts.append(
-                " ".join(
-                    item["voiceover"].strip()
-                    for item in voiceovers[number]["scene_voiceovers"]
-                )
-            )
-        _atomic_write_text(
-            self.path / "04_full_voiceover_script.txt",
-            "\n\n".join(chapter_texts).strip() + "\n",
-        )
-        _atomic_write_json(self.path / "03_scenes.json", mapped_scenes)
-
-    def status(self) -> dict[str, Any]:
-        completed = self._load_completed_chapters() if self.story_bible else {}
-        scenes = self._build_scene_manifest(completed)
-        voiceovers = (
-            self._load_voiceover_chapters(completed, scenes) if completed else {}
-        )
-        chapter_count = len(self.metadata["chapter_targets_minutes"])
-        all_chapters = len(completed) == chapter_count
-        all_voiceovers = len(voiceovers) == chapter_count
-        tts_audio_ready = self._tts_audio_ready()
-        return {
-            "project_id": self.metadata["project_id"],
-            "topic": self.metadata["topic"],
-            "target_minutes": self.metadata["target_minutes"],
-            "full_story_ready": self.story is not None,
-            "story_bible_ready": self.story_bible is not None,
-            "chapters_total": chapter_count,
-            "chapters_complete": len(completed),
-            "scenes_total": len(scenes),
-            "voiceover_chapters_complete": len(voiceovers),
-            "full_voiceover_ready": all_voiceovers
-            and (self.path / "04_full_voiceover_script.txt").is_file(),
-            "tts_audio_ready": tts_audio_ready,
-            "image_prompts_ready": (self.path / "05_image_prompts.json").is_file(),
-            "next_stage": _next_stage(
-                self.story is not None,
-                self.story_bible is not None,
-                all_chapters,
-                all_voiceovers,
-                (self.path / "05_image_prompts.json").is_file(),
-                tts_audio_ready,
-            ),
-            "messages_saved": len(self.messages),
-        }
+    def _update_tts_status(self, status: dict[str, object]) -> None:
+        path = self.path / "05_tts_job.json"
+        current = _read_json_object(path) if path.is_file() else {}
+        job_id = status.get("job_id")
+        if isinstance(job_id, str):
+            current["job_id"] = job_id
+        current["status"] = status.get("status", "unknown")
+        if isinstance(status.get("error"), str):
+            current["error"] = status["error"]
+        _atomic_write_json(path, current)
 
     def _tts_audio_ready(self) -> bool:
-        job_path = self.path / "06_tts_job.json"
+        job_path = self.path / "05_tts_job.json"
         if not job_path.is_file():
             return False
         job = _read_json_object(job_path)
         if job.get("status") != "completed":
             return False
-        wav_relative = job.get("wav_path")
-        srt_relative = job.get("srt_path")
+        wav_relative, srt_relative = job.get("wav_path"), job.get("srt_path")
         if not isinstance(wav_relative, str) or not isinstance(srt_relative, str):
             return False
-        wav_path = Path(wav_relative)
-        srt_path = Path(srt_relative)
+        wav_path, srt_path = Path(wav_relative), Path(srt_relative)
         if (
             wav_path.is_absolute()
             or srt_path.is_absolute()
@@ -715,39 +1109,115 @@ class GemmaProject:
             or ".." in srt_path.parts
         ):
             raise ValueError("Saved TTS artifact paths must stay inside the project.")
-        return (
-            (self.path / wav_path).is_file()
-            and (self.path / srt_path).is_file()
-        )
+        return (self.path / wav_path).is_file() and (self.path / srt_path).is_file()
 
-    def _save_metadata(self) -> None:
-        _atomic_write_json(self.path / "project.json", self.metadata)
+    def _validate_saved_artifacts(self) -> None:
+        story_path = self.path / "01_story.md"
+        bible_path = self.path / "02_bible.json"
+        plan_path = self.path / "03_chapters.json"
+        narration_path = self.path / "04_full_script.txt"
+        split_path = self.path / "04_chapter_split.json"
+        if bible_path.is_file() and not story_path.is_file():
+            raise ValueError("Bible exists but the story is missing.")
+        if plan_path.is_file() and not bible_path.is_file():
+            raise ValueError("Chapter plan exists but the Bible is missing.")
+        if narration_path.is_file() and not plan_path.is_file():
+            raise ValueError("Narration exists but the chapter plan is missing.")
+        if split_path.is_file() and not narration_path.is_file():
+            raise ValueError("Narration split exists but the full script is missing.")
+        if story_path.is_file():
+            self._load_story()
+        if bible_path.is_file():
+            self._load_bible()
+        if plan_path.is_file():
+            plan = self._load_chapter_plan()
+            self._load_chapter_stories(plan)
+        if narration_path.is_file():
+            self._load_narration()
+        if split_path.is_file():
+            plan = self._load_chapter_plan()
+            self._load_narration_chapters(plan)
+        if plan_path.is_file() and bible_path.is_file() and split_path.is_file():
+            plan = self._load_chapter_plan()
+            self._load_scene_chapters(
+                plan,
+                self._load_bible(),
+                self._load_narration_chapters(plan),
+            )
 
     def _save_messages(self) -> None:
         _atomic_write_json(self.path / "messages.json", self.messages)
 
 
-def _next_stage(
-    story_ready: bool,
-    bible_ready: bool,
-    chapters_ready: bool,
-    voiceover_ready: bool,
-    prompts_ready: bool,
-    tts_audio_ready: bool,
-) -> str:
-    if not story_ready:
-        return "generate-story"
-    if not bible_ready:
-        return "generate-bible"
-    if not chapters_ready:
-        return "all-chapters"
-    if not voiceover_ready:
-        return "all-voiceover"
-    if not prompts_ready:
-        return "compile-prompts"
-    if not tts_audio_ready:
-        return "generate-tts"
-    return "align-scenes"
+def _stage_user_prompt(stage: str, values: dict[str, Any]) -> str:
+    messages = build_messages(stage, **values)
+    return (
+        "<stage_instructions>\n"
+        + messages[0]["content"]
+        + "\n</stage_instructions>\n\n"
+        + messages[1]["content"]
+    )
+
+
+def _brief_from_metadata(
+    metadata: dict[str, Any], targets: dict[str, Any]
+) -> dict[str, Any]:
+    story_target = int(targets["STORY_TARGET_WORDS"])
+    narration_target = int(targets["NARRATION_TARGET_WORDS"])
+    return {
+        "title": metadata["title"],
+        "mode": metadata["mode"],
+        "style_hint": metadata["style_hint"],
+        "target_minutes": metadata["target_minutes"],
+        "words_per_minute": metadata["words_per_minute"],
+        "narration_target_words": narration_target,
+        "narration_word_range": list(word_range(narration_target, 0.10)),
+        "story_target_words": story_target,
+        "story_word_range": list(word_range(story_target, 0.15)),
+        "chapter_count_range": [
+            targets["MIN_CHAPTERS"],
+            targets["MAX_CHAPTERS"],
+        ],
+    }
+
+
+def _submission_from_saved(saved: dict[str, Any]) -> TTSJobSubmission:
+    job_id = saved.get("job_id")
+    status = saved.get("status")
+    words = saved.get("word_count")
+    wait = saved.get("estimated_wait_seconds")
+    if (
+        not isinstance(job_id, str)
+        or not isinstance(status, str)
+        or isinstance(words, bool)
+        or not isinstance(words, int)
+        or isinstance(wait, bool)
+        or not isinstance(wait, (int, float))
+    ):
+        raise ValueError("Saved TTS job metadata is invalid.")
+    return TTSJobSubmission(job_id, status, words, float(wait))
+
+
+def _join_continuations(parts: list[str]) -> str:
+    result = parts[0].rstrip()
+    for part in parts[1:]:
+        continuation = part.lstrip()
+        if not continuation:
+            continue
+        left_words = result.split()
+        right_words = continuation.split()
+        overlap = 0
+        for size in range(min(40, len(left_words), len(right_words)), 0, -1):
+            if [word.casefold() for word in left_words[-size:]] == [
+                word.casefold() for word in right_words[:size]
+            ]:
+                overlap = size
+                break
+        if overlap:
+            continuation = " ".join(right_words[overlap:])
+        if continuation:
+            result += (" " if result and not result.endswith(("\n", " ")) else "") + continuation
+    return result.strip()
 
 
 def _read_messages(path: Path) -> list[dict[str, str]]:
@@ -759,7 +1229,7 @@ def _read_messages(path: Path) -> list[dict[str, str]]:
         raise ValueError(f"Invalid conversation JSON in {path}.") from exc
     if not isinstance(value, list) or not value:
         raise ValueError(f"Conversation history in {path} must be a non-empty list.")
-    messages: list[dict[str, str]] = []
+    messages = []
     for index, item in enumerate(value):
         if (
             not isinstance(item, dict)

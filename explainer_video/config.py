@@ -58,7 +58,7 @@ class Settings:
     gemma_model: str
     gemma_projects_dir: Path
     gemma_api_timeout_seconds: float
-    gemma_max_tokens: int
+    gemma_words_per_minute: float
     api_timeout_seconds: float
     output_path: Path
     width: int
@@ -94,7 +94,7 @@ class Settings:
                 os.getenv("GEMMA_PROJECTS_DIR", "workspace/gemma_projects")
             ).expanduser(),
             gemma_api_timeout_seconds=_number("GEMMA_API_TIMEOUT_SECONDS", 600.0),
-            gemma_max_tokens=_integer("GEMMA_MAX_TOKENS", 16384),
+            gemma_words_per_minute=_number("GEMMA_WORDS_PER_MINUTE", 145.0),
             api_timeout_seconds=_number("API_TIMEOUT_SECONDS", 120.0),
             output_path=Path(os.getenv("OUTPUT_PATH", "output.mp4")).expanduser(),
             width=_integer("WIDTH", 1024),
@@ -148,6 +148,6 @@ class Settings:
             raise ValueError("API_TIMEOUT_SECONDS must be greater than zero.")
         if self.gemma_api_timeout_seconds <= 0:
             raise ValueError("GEMMA_API_TIMEOUT_SECONDS must be greater than zero.")
-        if self.gemma_max_tokens < 1:
-            raise ValueError("GEMMA_MAX_TOKENS must be at least 1.")
+        if self.gemma_words_per_minute <= 0:
+            raise ValueError("GEMMA_WORDS_PER_MINUTE must be greater than zero.")
 
