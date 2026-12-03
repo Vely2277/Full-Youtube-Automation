@@ -2,52 +2,62 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 
 from explainer_video.api import ServiceClient
 from explainer_video.config import Settings
 from explainer_video.gemma import GemmaClient
 from explainer_video.gemma_project import GemmaProject
+from explainer_video.gemma_prompts import MODE_OPTIONS, normalize_mode
 from explainer_video.gemma_workflow import count_words
-from explainer_video.gemma_prompts import MODES
 from explainer_video.tts import TTSClient
+
+
+def _choose_mode(mode_choice: str | None) -> str:
+    if mode_choice is not None:
+        return normalize_mode(mode_choice)
+
+    print("Select a story mode:")
+    for number, (_, label) in MODE_OPTIONS.items():
+        print(f"  {label} = {number}")
+    while True:
+        choice = input("Choose a mode number (1-4): ").strip()
+        if choice in MODE_OPTIONS:
+            return normalize_mode(choice)
+        print("Invalid choice. Enter a number from 1 to 4.")
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gemma-project",
         description=(
-            "Build a documentary project from validated research through a full "
-            "narration, chapter scenes, and compiled image prompts."
+            "Build a long-form story project from a title, target runtime, and "
+            "optional story notes."
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
     create = commands.add_parser(
-        "create", help="Create a project brief and an empty research text file."
+        "create", help="Create a story brief and an optional story-notes file."
     )
     create.add_argument("--project", required=True, help="Unique lowercase project ID.")
-    create.add_argument("--title", required=True, help="Documentary title.")
+    create.add_argument("--title", required=True, help="Story title.")
     create.add_argument(
         "--duration-minutes",
         type=float,
         required=True,
-        help="Target spoken runtime in minutes.",
+        help="Target story runtime in minutes.",
     )
     create.add_argument(
         "--mode",
-        choices=sorted(MODES),
-        default="documentary",
-        help="Prompt mode for the story, narration, and visuals.",
-    )
-    create.add_argument(
-        "--style-hint",
-        default="none",
-        help="Optional art-style direction used when Gemma builds the Bible.",
+        choices=tuple(MODE_OPTIONS),
+        help="Mode number: 1 documentary, 2 story, 3 fiction, 4 what-if. "
+        "If omitted, choose interactively.",
     )
 
     command_help = {
-        "generate-story": "Write the story from the validated research file.",
+        "generate-story": "Write the story from its title and optional notes.",
         "generate-bible": "Extract the fixed art, character, and setting Bible.",
         "plan-chapters": "Plan chapters and slice the story using exact anchors.",
         "generate-narration": "Write and validate one continuous narration script.",
@@ -77,20 +87,26 @@ def _parser() -> argparse.ArgumentParser:
 def run(args: argparse.Namespace) -> int:
     settings = Settings.from_env()
     if args.command == "create":
+        mode = _choose_mode(getattr(args, "mode", None))
         project = GemmaProject.create(
             settings,
             args.project,
             args.title,
             args.duration_minutes,
-            mode=args.mode,
-            style_hint=args.style_hint,
+            mode=mode,
         )
         brief = json.loads(
             (project.path / "00_brief.json").read_text(encoding="utf-8")
         )
         print(f"Project created: {project.metadata['project_id']}")
-        print(f"Research file: {project.path / '00_research.txt'}")
-        print("Add your validated research to that file before generating the story.")
+        mode_number = next(
+            number
+            for number, (mode_name, _) in MODE_OPTIONS.items()
+            if mode_name == mode
+        )
+        print(f"Mode: {MODE_OPTIONS[mode_number][1]} ({mode_number})")
+        print(f"Optional story notes: {project.path / '00_research.txt'}")
+        print("Optionally add story details, character notes, or research before generating.")
         print(
             f"Targets: story {brief['story_target_words']} words; "
             f"narration {brief['narration_target_words']} words."
@@ -106,7 +122,12 @@ def run(args: argparse.Namespace) -> int:
         return 0
     if args.command == "generate-story":
         story = project.generate_story(GemmaClient(settings))
-        print(f"Accepted story: {count_words(story)} words.")
+        print(
+            f"Accepted story: {count_words(story)} words. "
+            f"Saved to {project.path / '01_story.md'}."
+        )
+        print("\n--- Story ---\n")
+        print(story, flush=True)
         return 0
     if args.command == "generate-bible":
         bible = project.generate_bible(GemmaClient(settings))
@@ -203,6 +224,7 @@ def _chat_loop(project: GemmaProject, client: GemmaClient) -> None:
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = _parser()
     args = parser.parse_args()
     try:

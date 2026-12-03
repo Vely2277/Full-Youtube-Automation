@@ -1,21 +1,23 @@
 """
-gemma_prompts.py - Gemma 4 26B-A4B prompt suite for the documentary pipeline (stages 1-7).
+gemma_prompts.py - Gemma 4 26B-A4B prompt suite for the stateless documentary pipeline (stages 1-7).
 
-Python builds each stage prompt from saved project files and sends it with the complete
-saved project conversation. Failed stage outputs remain in conversation history for
-continuity, but are never accepted as project artifacts.
+Stateless by design: Python builds every prompt from files on disk, calls Gemma once, validates the
+reply, and saves only on success. No chat history is ever replayed. A failed reply is thrown away.
 
 Placeholders are {UPPER_SNAKE_CASE}. render() replaces ONLY those, so the JSON examples inside the
 prompts (quoted lowercase keys) are never touched and can never break formatting.
 
 Quick use:
-    from explainer_video.gemma_prompts import build_messages, mode_vars, size_vars, STAGES, GEMMA_EXTRA_BODY
+    from explainer_video.gemma_prompts import (
+        build_messages, mode_vars, size_vars, STAGES, GEMMA_EXTRA_BODY, max_tokens_for
+    )
 
     v = {**mode_vars("what_if"), **size_vars(minutes=30), "TITLE": title, "RESEARCH": research}
     resp = client.chat.completions.create(
         model=GEMMA_MODEL,
         messages=build_messages("story", **v),
         temperature=STAGES["story"]["temperature"],
+        max_tokens=max_tokens_for("story", **v),
         extra_body=GEMMA_EXTRA_BODY,
     )
 
@@ -29,6 +31,7 @@ GEMMA_EXTRA_BODY = {"repetition_penalty": 1.1}
 # Thinking-off is a server / chat-template switch (it differs between vLLM, llama.cpp, Ollama and
 # proxies). Set it in your client; it is deliberately not hard-coded here.
 
+MAX_TOKENS_CAP = 16384          # your server's GEMMA_MAX_TOKENS
 WORDS_PER_MINUTE = 145          # replace with the rate measured from your first TTS test
 
 DEFAULT_MOODS = [
@@ -120,6 +123,25 @@ Genre: what-if. Show the hypothetical as if it were happening, directly and conc
 """,
     },
 }
+
+MODE_OPTIONS = {
+    "1": ("documentary", "Documentary"),
+    "2": ("story", "Story adaptation"),
+    "3": ("fiction", "Fiction"),
+    "4": ("what_if", "What if"),
+}
+
+
+def normalize_mode(mode: str | int) -> str:
+    if isinstance(mode, bool):
+        raise ValueError("Choose a mode using a number from 1 to 4 or a mode name.")
+    value = str(mode).strip().lower().replace(" ", "_")
+    if value in MODE_OPTIONS:
+        return MODE_OPTIONS[value][0]
+    if value in MODES:
+        return value
+    raise ValueError("Choose a mode using a number from 1 to 4 or a mode name.")
+
 
 # --------------------------------------------------------------------------- STAGE 1: STORY
 SYS_STORY = r"""
@@ -466,58 +488,6 @@ Each scene line is: scene_id | start-end in seconds | narration spoken in that s
 Return the audio plan for all {CHAPTER_COUNT} chapters as one JSON object.
 """
 
-# --------------------------------------------------------------------------- retries
-STORY_LENGTH_RETRY = r"""
-Your previous story contained {ACTUAL_WORDS} words. The target is {TARGET_WORDS} words.
-The accepted range is {MIN_WORDS}-{MAX_WORDS} words.
-Revise and return the complete story, not an explanation. If it is short, add only
-relevant depth supported by the research; if it is long, tighten repetition and
-secondary detail. Do not add unsupported facts or filler.
-"""
-
-NARRATION_LENGTH_RETRY = r"""
-Your previous narration contained {ACTUAL_WORDS} words. The target is {TARGET_WORDS} words.
-The accepted range is {MIN_WORDS}-{MAX_WORDS} words.
-Revise and return the complete continuous narration, not an explanation. Preserve
-the story's facts, chapter arc, spoken style and closing. Add no filler or new facts.
-"""
-
-JSON_REPAIR = r"""
-Your previous JSON response failed Python validation:
-{VALIDATION_ERROR}
-Return the complete corrected JSON object for the same stage. Fix the named field
-or constraint, preserve all valid content, and add no explanation or extra fields.
-"""
-
-ANCHOR_REPAIR = r"""
-The opening anchor for chapter {CHAPTER_INDEX} {ANCHOR_ERROR}
-Return the corrected opening_words copied exactly from the source. It must start at
-the intended chapter boundary. Use the first 10 words; extend only as far as needed,
-up to 20 words, to make the exact anchor unique. Do not paraphrase.
-"""
-
-SCENE_COPY_REPAIR = r"""
-The scene text failed the exact narration-copy check:
-{VALIDATION_ERROR}
-Repartition the original chapter narration verbatim, in order. Change only scene
-boundaries; do not rewrite, omit, add, correct or repeat any narration words.
-Return the complete scenes JSON object.
-"""
-
-SCENE_SIZE_REPAIR = r"""
-These scenes violate the required scene word bounds:
-{VALIDATION_ERROR}
-Keep the narration words exactly as supplied and in the same order. Move scene
-boundaries to make each scene 10-30 words, except a standalone short sentence or
-the final remainder may be shorter. Return the complete scenes JSON object.
-"""
-
-TRUNCATION_CONTINUATION = r"""
-The previous {DELIVERABLE} was cut off before it was complete. Continue from the
-exact point where it stopped. Do not repeat any of the previous text, do not add a
-heading or explanation, and return only the continuation in the same format.
-"""
-
 # --------------------------------------------------------------------------- stage registry
 STAGES = {
     "story":     {"system": SYS_STORY,     "user": USER_STORY,     "temperature": 0.8, "format": "text"},
@@ -560,28 +530,20 @@ def build_messages(stage: str, **values) -> list:
     ]
 
 
-def build_retry(kind: str, **values) -> str:
-    templates = {
-        "story_length": STORY_LENGTH_RETRY,
-        "narration_length": NARRATION_LENGTH_RETRY,
-        "json": JSON_REPAIR,
-        "anchor": ANCHOR_REPAIR,
-        "scene_copy": SCENE_COPY_REPAIR,
-        "scene_size": SCENE_SIZE_REPAIR,
-        "continuation": TRUNCATION_CONTINUATION,
-    }
-    try:
-        template = templates[kind]
-    except KeyError as exc:
-        raise ValueError(f"Unknown Gemma retry type: {kind}") from exc
-    return render(template.strip(), **values)
+def max_tokens_for(stage: str, **v) -> int:
+    if stage == "story":
+        return min(MAX_TOKENS_CAP, int(v["STORY_TARGET_WORDS"] * 1.8) + 800)
+    if stage == "narration":
+        return min(MAX_TOKENS_CAP, int(v["NARRATION_TARGET_WORDS"] * 1.8) + 800)
+    return {"bible": 3500, "chapters": 2500, "split": 1500, "scenes": 8000, "audio": 4500}[stage]
 
 
 # --------------------------------------------------------------------------- variable builders
-def mode_vars(mode: str) -> dict:
-    m = MODES[mode]
+def mode_vars(mode: str | int) -> dict:
+    mode_name = normalize_mode(mode)
+    m = MODES[mode_name]
     return {
-        "MODE": mode,
+        "MODE": mode_name,
         "STORY_GUIDE": m["story"].strip(),
         "NARRATION_GUIDE": m["narration"].strip(),
         "VISUAL_GUIDE": m["visual"].strip(),

@@ -21,26 +21,37 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 Edit `.env` and set `IMAGE_API_BASE_URL`, `IMAGE_API_TOKEN`, and `DEPTH_API_BASE_URL`. The image API key is required and is sent by the OpenAI SDK as a bearer token. `DEPTH_API_TOKEN` is optional and is sent only to the configured depth service. Keep `.env` private.
 
-## Gemma documentary workflow
+## Gemma story workflow
 
 Gemma projects use the OpenAI-compatible Chat Completions endpoint. Configure
 `GEMMA_API_BASE_URL` (normally ending in `/v1`), `GEMMA_API_TOKEN`, `GEMMA_MODEL`,
 `GEMMA_API_TIMEOUT_SECONDS`, `GEMMA_PROJECTS_DIR`, and
 `GEMMA_WORDS_PER_MINUTE` in `.env`. The default speaking rate is 145 words per
-minute. There is no application-side output-token cap; the hosted server still
-enforces its own context and generation limits.
+minute. Each request allows up to 5,000 reasoning tokens and sets a 9,000-token
+total generation limit, leaving at least 4,000 tokens for the final answer when
+the full reasoning budget is used. Per-request reasoning budgets require a
+llama.cpp server at or after commit `b9982`.
 
-The complete ordered system, user, and assistant message history is stored locally
-and sent on every request. It is not silently truncated. If the endpoint rejects a
-request because the history exceeds its configured context, the error is surfaced
-and the saved project history remains available.
+Each workflow stage is sent with its original prompt and the required project
+source files; prior stage conversations are not replayed for generation. Completed
+requests and responses are saved locally; truncated or repeated partial output
+is discarded. The explicit `chat` command uses its saved conversation history.
 
-Create a project brief and an empty research file, then add your validated research
-before generating the story:
+Gemma CLI commands report each request start, retry, and response duration. The
+client consumes streamed response chunks internally so long generations keep
+reverse proxies active; it discards reasoning-channel chunks and assembles only
+answer text. The CLI does not print partial tokens: accepted story text is printed
+after validation and saved as `01_story.md`. While a request is pending, it prints
+a waiting heartbeat every 30 seconds.
+
+Create a project using the story title and target runtime. If `--mode` is omitted,
+the CLI displays a numbered menu: 1 Documentary, 2 Story adaptation, 3 Fiction,
+4 What-if. You can also pass the number directly. Add optional story details or
+research to `00_research.txt`; the story can be generated from the title alone.
 
 ```powershell
 python run_gemma.py create --project rooftop-garden `
-  --title "The Hidden Rooftop Garden" --duration-minutes 30
+  --title "The Hidden Rooftop Garden" --duration-minutes 30 --mode 1
 ```
 
 The ordered stages and their CLI commands are:
@@ -67,15 +78,17 @@ depth API request per scene. TTS collection is also separate:
 python run_gemma.py collect-tts --project rooftop-garden
 ```
 
-The workflow writes `00_research.txt`, `00_brief.json`, `01_story.md`,
+The workflow writes optional notes to `00_research.txt`, `00_brief.json`, `01_story.md`,
 `02_bible.json`, `03_chapters.json`, `03_chapter_stories/`,
 `04_full_script.txt`, `04_chapter_split.json`, `05_narration/`, `05_tts/`,
 `05_tts_job.json`, `06_scenes/`, `06_scenes_manifest.json`,
 `07_image_prompts.json`, and `08_scene_assets/`. The brief uses the configured
 words-per-minute rate; story length is targeted at 1.2 times the narration word
 target. Story acceptance is within ±15% of target and narration within ±10%.
-Truncated text is continued; invalid responses get an initial attempt plus three
-repair retries and are not saved unless validation succeeds.
+Repeated output is stopped while streaming. Truncated or repeated responses are
+discarded and retried once from the original prompt; other invalid responses may
+receive up to three retries. Failed partial output is not saved as conversation
+history or as a project artifact.
 
 Chapter plans use exact story openings to slice the source story without loss.
 Narration is written as one complete script, then split using exact openings. Each

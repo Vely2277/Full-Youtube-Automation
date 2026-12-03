@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
 import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,24 +18,24 @@ import cv2
 from explainer_video.api import ServiceClient
 from explainer_video.config import Settings
 from explainer_video.gemma import (
-    STORY_SYSTEM_PROMPT,
     ChatReply,
     GemmaClient,
+    GemmaAPIError,
     GemmaValidationError,
+    OUTPUT_FAILURE_FINISH_REASONS,
     parse_json_response,
 )
 from explainer_video.gemma_prompts import (
     GEMMA_EXTRA_BODY,
-    MODES,
     STAGES,
     build_messages,
-    build_retry,
     format_chapter_stories,
     format_chapters_list,
     format_names,
     format_previous_scene,
     format_ids,
     mode_vars,
+    normalize_mode,
     size_vars,
 )
 from explainer_video.gemma_workflow import (
@@ -63,7 +66,35 @@ from explainer_video.video import encode_mp4
 
 PROJECT_SCHEMA_VERSION = 3
 MAX_RETRIES = 3
+MAX_OUTPUT_FAILURE_RETRIES = 1
+MAX_TOTAL_ATTEMPTS = MAX_RETRIES + MAX_OUTPUT_FAILURE_RETRIES + 1
+REQUEST_PROGRESS_INTERVAL_SECONDS = 30.0
 PROJECT_SLUG_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
+logger = logging.getLogger(__name__)
+
+
+def _retry_after_failure(
+    reply: ChatReply,
+    *,
+    output_retry_used: bool,
+    validation_retries: int,
+) -> tuple[bool, bool, int]:
+    if reply.finish_reason in OUTPUT_FAILURE_FINISH_REASONS:
+        return not output_retry_used, True, validation_retries
+    if output_retry_used or validation_retries >= MAX_RETRIES:
+        return False, output_retry_used, validation_retries
+    return True, output_retry_used, validation_retries + 1
+
+
+def _raise_for_incomplete_reply(reply: ChatReply, deliverable: str) -> None:
+    if reply.finish_reason == "length":
+        raise GemmaValidationError(
+            f"{deliverable} response was truncated at the token limit."
+        )
+    if reply.finish_reason == "repetition":
+        raise GemmaValidationError(
+            f"{deliverable} response was stopped after repeated output was detected."
+        )
 
 
 def project_path(projects_dir: Path, project_id: str) -> Path:
@@ -87,7 +118,7 @@ class GemmaProject:
         title: str,
         target_minutes: float,
         *,
-        mode: str = "documentary",
+        mode: str | int = "documentary",
         style_hint: str = "none",
     ) -> GemmaProject:
         path = project_path(settings.gemma_projects_dir, project_id)
@@ -95,16 +126,17 @@ class GemmaProject:
             raise FileExistsError(f"Gemma project already exists: {project_id}")
         if not title.strip():
             raise ValueError("Project title cannot be empty.")
-        if mode not in MODES:
-            raise ValueError("Mode must be documentary, story, fiction, or what_if.")
         if not math.isfinite(float(target_minutes)) or target_minutes <= 0:
             raise ValueError("Target runtime must be a positive finite number.")
+        mode_name = normalize_mode(mode)
+        if not isinstance(style_hint, str):
+            raise TypeError("Style hint must be text.")
         targets = size_vars(float(target_minutes), settings.gemma_words_per_minute)
         metadata = {
             "schema_version": PROJECT_SCHEMA_VERSION,
             "project_id": project_id,
             "title": title.strip(),
-            "mode": mode,
+            "mode": mode_name,
             "style_hint": style_hint.strip() or "none",
             "target_minutes": targets["TARGET_MINUTES"],
             "words_per_minute": settings.gemma_words_per_minute,
@@ -123,16 +155,13 @@ class GemmaProject:
                 (path / directory).mkdir()
             _atomic_write_json(path / "project.json", metadata)
             _atomic_write_json(path / "00_brief.json", brief)
-            _atomic_write_json(
-                path / "messages.json",
-                [{"role": "system", "content": STORY_SYSTEM_PROMPT}],
-            )
+            _atomic_write_json(path / "messages.json", [])
         except OSError:
             raise
         return cls(
             path=path,
             metadata=metadata,
-            messages=[{"role": "system", "content": STORY_SYSTEM_PROMPT}],
+            messages=[],
             settings=settings,
         )
 
@@ -151,8 +180,7 @@ class GemmaProject:
             raise ValueError("Project ID does not match the project folder.")
         if not isinstance(metadata.get("title"), str) or not metadata["title"].strip():
             raise ValueError("Project metadata must contain a non-empty title.")
-        if metadata.get("mode") not in MODES:
-            raise ValueError("Project metadata contains an unsupported mode.")
+        normalize_mode(metadata.get("mode", "documentary"))
         minutes = metadata.get("target_minutes")
         wpm = metadata.get("words_per_minute")
         if (
@@ -199,15 +227,11 @@ class GemmaProject:
         if story_path.exists():
             raise FileExistsError("This project already has an accepted story.")
         research = (self.path / "00_research.txt").read_text(encoding="utf-8").strip()
-        if not research:
-            raise ValueError(
-                "Add your validated research to 00_research.txt before generating the story."
-            )
         values = {
-            **mode_vars(self.metadata["mode"]),
+            **mode_vars(self.metadata.get("mode", "documentary")),
             **self.targets,
             "TITLE": self.title,
-            "RESEARCH": research,
+            "RESEARCH": research or "No additional story notes were supplied.",
         }
         prompt = _stage_user_prompt("story", values)
         story = self._generate_text(
@@ -215,7 +239,6 @@ class GemmaProject:
             prompt,
             stage="story",
             target_words=int(self.targets["STORY_TARGET_WORDS"]),
-            tolerance=0.15,
         )
         _atomic_write_text(story_path, story + "\n")
         return story
@@ -224,7 +247,7 @@ class GemmaProject:
         story = self._load_story()
         values = {
             "TITLE": self.title,
-            "STYLE_HINT": self.metadata["style_hint"],
+            "STYLE_HINT": self.metadata.get("style_hint", "none"),
             "STORY": story,
         }
         prompt = _stage_user_prompt("bible", values)
@@ -296,7 +319,7 @@ class GemmaProject:
         names = format_names(bible)
         chapters = format_chapters_list(plan["chapters"])
         values = {
-            **mode_vars(self.metadata["mode"]),
+            **mode_vars(self.metadata.get("mode", "documentary")),
             **self.targets,
             "TITLE": self.title,
             "NAME_LIST": names,
@@ -309,7 +332,6 @@ class GemmaProject:
             prompt,
             stage="narration",
             target_words=int(self.targets["NARRATION_TARGET_WORDS"]),
-            tolerance=0.10,
         )
         _atomic_write_text(narration_path, narration + "\n")
         return narration
@@ -389,7 +411,7 @@ class GemmaProject:
         previous_scene = previous_scenes[-1] if previous_scenes else None
         chapter = plan["chapters"][next_index - 1]
         values = {
-            **mode_vars(self.metadata["mode"]),
+            **mode_vars(self.metadata.get("mode", "documentary")),
             "CHAPTER_INDEX": next_index,
             "CHAPTER_COUNT": len(plan["chapters"]),
             "CHAPTER_TITLE": chapter["title"],
@@ -405,18 +427,24 @@ class GemmaProject:
         prompt = _stage_user_prompt("scenes", values)
         last_payload: dict[str, Any] | None = None
         last_error: GemmaValidationError | None = None
-        request_prompt = prompt
-        for attempt in range(MAX_RETRIES + 1):
+        output_retry_used = False
+        validation_retries = 0
+        attempts_made = 0
+        for attempt in range(MAX_TOTAL_ATTEMPTS):
+            attempts_made = attempt + 1
             reply = self._send(
                 client,
-                request_prompt,
+                prompt,
                 temperature=STAGES["scenes"]["temperature"],
+                progress_label=(
+                    f"scene chapter {next_index}, attempt "
+                    f"{attempts_made}/{MAX_TOTAL_ATTEMPTS}"
+                ),
             )
             try:
-                if reply.finish_reason == "length":
-                    raise GemmaValidationError(
-                        f"Chapter {next_index} scene JSON was truncated."
-                    )
+                _raise_for_incomplete_reply(
+                    reply, f"Chapter {next_index} scene JSON"
+                )
                 payload = parse_json_response(reply.content)
                 last_payload = payload
                 validate_scenes(
@@ -428,10 +456,22 @@ class GemmaProject:
                 return self._save_scene_chapter(next_index, payload, completed)
             except GemmaValidationError as exc:
                 last_error = exc
-                if attempt < MAX_RETRIES:
-                    request_prompt = self._scene_repair_prompt(
-                        exc, next_index, attempt
+                retry, output_retry_used, validation_retries = _retry_after_failure(
+                    reply,
+                    output_retry_used=output_retry_used,
+                    validation_retries=validation_retries,
+                )
+                if retry:
+                    logger.info(
+                        "Gemma scene chapter %d failed validation: %s. Retrying "
+                        "(%d/%d).",
+                        next_index,
+                        exc,
+                        attempts_made,
+                        MAX_TOTAL_ATTEMPTS,
                     )
+                else:
+                    break
 
         if (
             last_payload is not None
@@ -452,7 +492,7 @@ class GemmaProject:
             raise GemmaValidationError("Gemma scenes could not be validated.")
         raise GemmaValidationError(
             f"Chapter {next_index} scene generation failed after "
-            f"{MAX_RETRIES} retries: {last_error}"
+            f"{attempts_made} attempts: {last_error}"
         ) from last_error
 
     def generate_all_scene_chapters(self, client: GemmaClient) -> list[dict[str, Any]]:
@@ -578,7 +618,12 @@ class GemmaProject:
     def send_chat(self, client: GemmaClient, message: str) -> ChatReply:
         if not message.strip():
             raise ValueError("Chat message cannot be empty.")
-        return self._send(client, message.strip())
+        return self._send(
+            client,
+            message.strip(),
+            include_history=True,
+            progress_label="chat",
+        )
 
     def start_tts(
         self,
@@ -745,7 +790,7 @@ class GemmaProject:
         return {
             "project_id": self.metadata["project_id"],
             "title": self.title,
-            "mode": self.metadata["mode"],
+            "mode": normalize_mode(self.metadata.get("mode", "documentary")),
             "target_minutes": self.target_minutes,
             "research_ready": bool(
                 (self.path / "00_research.txt").read_text(encoding="utf-8").strip()
@@ -774,21 +819,24 @@ class GemmaProject:
         *,
         stage: str,
         target_words: int,
-        tolerance: float,
     ) -> str:
-        prompt = initial_prompt
         last_error: GemmaValidationError | None = None
-        for attempt in range(MAX_RETRIES + 1):
+        output_retry_used = False
+        validation_retries = 0
+        attempts_made = 0
+        for attempt in range(MAX_TOTAL_ATTEMPTS):
+            attempts_made = attempt + 1
             reply = self._send(
                 client,
-                prompt,
+                initial_prompt,
                 temperature=STAGES[stage]["temperature"],
+                progress_label=(
+                    f"{stage} attempt {attempts_made}/{MAX_TOTAL_ATTEMPTS}"
+                ),
             )
             try:
                 text = self._complete_truncated_text(
-                    client,
                     reply,
-                    stage=stage,
                     deliverable="story" if stage == "story" else "narration script",
                 )
                 if stage == "story":
@@ -796,52 +844,36 @@ class GemmaProject:
                 return validate_narration_text(text, target_words)
             except GemmaValidationError as exc:
                 last_error = exc
-                if attempt < MAX_RETRIES:
-                    minimum, maximum = word_range(target_words, tolerance)
-                    retry_kind = "story_length" if stage == "story" else "narration_length"
-                    prompt = build_retry(
-                        retry_kind,
-                        ACTUAL_WORDS=count_words(reply.content),
-                        TARGET_WORDS=target_words,
-                        MIN_WORDS=minimum,
-                        MAX_WORDS=maximum,
+                retry, output_retry_used, validation_retries = _retry_after_failure(
+                    reply,
+                    output_retry_used=output_retry_used,
+                    validation_retries=validation_retries,
+                )
+                if retry:
+                    logger.info(
+                        "Gemma %s response failed validation: %s. Retrying (%d/%d).",
+                        stage,
+                        exc,
+                        attempts_made,
+                        MAX_TOTAL_ATTEMPTS,
                     )
+                else:
+                    break
         if last_error is None:
             raise GemmaValidationError(f"{stage} generation failed without a response.")
         raise GemmaValidationError(
-            f"{stage.title()} did not pass validation after {MAX_RETRIES} retries: "
+            f"{stage.title()} did not pass validation after {attempts_made} attempts: "
             f"{last_error}"
         ) from last_error
 
     def _complete_truncated_text(
         self,
-        client: GemmaClient,
         first_reply: ChatReply,
         *,
-        stage: str,
         deliverable: str,
     ) -> str:
-        parts = [first_reply.content]
-        reply = first_reply
-        for _ in range(MAX_RETRIES):
-            if reply.finish_reason != "length":
-                return _join_continuations(parts)
-            continuation = build_retry(
-                "continuation",
-                DELIVERABLE=deliverable,
-            )
-            reply = self._send(
-                client,
-                continuation,
-                temperature=STAGES[stage]["temperature"],
-            )
-            parts.append(reply.content)
-        if reply.finish_reason == "length":
-            raise GemmaValidationError(
-                f"{deliverable.title()} remains truncated after {MAX_RETRIES} "
-                "continuation retries; it was not saved."
-            )
-        return _join_continuations(parts)
+        _raise_for_incomplete_reply(first_reply, deliverable.title())
+        return first_reply.content
 
     def _request_json(
         self,
@@ -853,89 +885,117 @@ class GemmaProject:
         schema: dict[str, Any],
         validator: Callable[[dict[str, Any]], dict[str, Any]],
     ) -> dict[str, Any]:
-        prompt = initial_prompt
         last_error: GemmaValidationError | None = None
-        for attempt in range(MAX_RETRIES + 1):
+        output_retry_used = False
+        validation_retries = 0
+        attempts_made = 0
+        for attempt in range(MAX_TOTAL_ATTEMPTS):
+            attempts_made = attempt + 1
             reply = self._send(
                 client,
-                prompt,
+                initial_prompt,
                 schema_name=schema_name,
                 schema=schema,
                 temperature=STAGES[stage]["temperature"],
+                progress_label=(
+                    f"{stage} JSON attempt {attempts_made}/{MAX_TOTAL_ATTEMPTS}"
+                ),
             )
             try:
-                if reply.finish_reason == "length":
-                    raise GemmaValidationError(
-                        "Gemma JSON response was truncated by the endpoint."
-                    )
+                _raise_for_incomplete_reply(reply, "Gemma JSON response")
                 payload = parse_json_response(reply.content)
                 return validator(payload)
             except GemmaValidationError as exc:
                 last_error = exc
-                if attempt < MAX_RETRIES:
-                    prompt = self._json_repair_prompt(stage, exc)
+                retry, output_retry_used, validation_retries = _retry_after_failure(
+                    reply,
+                    output_retry_used=output_retry_used,
+                    validation_retries=validation_retries,
+                )
+                if retry:
+                    logger.info(
+                        "Gemma %s JSON failed validation: %s. Retrying (%d/%d).",
+                        stage,
+                        exc,
+                        attempts_made,
+                        MAX_TOTAL_ATTEMPTS,
+                    )
+                    continue
+                break
         if last_error is None:
             raise GemmaValidationError(f"{stage} JSON response could not be validated.")
         raise GemmaValidationError(
-            f"{stage.title()} JSON failed validation after {MAX_RETRIES} retries: "
+            f"{stage.title()} JSON failed validation after {attempts_made} attempts: "
             f"{last_error}"
         ) from last_error
-
-    def _json_repair_prompt(
-        self, stage: str, error: GemmaValidationError
-    ) -> str:
-        text = str(error)
-        anchor_match = re.search(r"(?:chapter|split chapter) (\d+)", text, re.IGNORECASE)
-        if "opening" in text.lower() and anchor_match:
-            prompt = build_retry(
-                "anchor",
-                CHAPTER_INDEX=anchor_match.group(1),
-                ANCHOR_ERROR=text,
-            )
-            return (
-                prompt
-                + "\nReturn the complete corrected JSON object for this stage."
-            )
-        return build_retry("json", VALIDATION_ERROR=text)
-
-    def _scene_repair_prompt(
-        self,
-        error: GemmaValidationError,
-        chapter_index: int,
-        attempt: int,
-    ) -> str:
-        detail = str(error)
-        if "exactly cover its narration" in detail:
-            return build_retry("scene_copy", VALIDATION_ERROR=detail)
-        if "word" in detail.lower() or "sentence" in detail.lower():
-            return build_retry("scene_size", VALIDATION_ERROR=detail)
-        if "character" in detail.lower() or "setting" in detail.lower() or "ID" in detail:
-            return build_retry("json", VALIDATION_ERROR=detail)
-        return build_retry("json", VALIDATION_ERROR=detail)
 
     def _send(
         self,
         client: GemmaClient,
         user_content: str,
         *,
+        include_history: bool = False,
         schema_name: str | None = None,
         schema: dict[str, Any] | None = None,
         temperature: float | None = None,
+        progress_label: str = "request",
     ) -> ChatReply:
-        next_messages = [
-            *self.messages,
-            {"role": "user", "content": user_content},
-        ]
-        reply = client.complete(
-            next_messages,
-            schema_name=schema_name,
-            schema=schema,
-            temperature=temperature,
-            extra_body=GEMMA_EXTRA_BODY,
+        user_message = {"role": "user", "content": user_content}
+        request_messages = (
+            [message for message in self.messages if message["role"] != "system"]
+            + [user_message]
+            if include_history
+            else [user_message]
         )
-        next_messages.append({"role": "assistant", "content": reply.content})
-        self.messages = next_messages
-        self._save_messages()
+        logger.info(
+            "Gemma %s: sending API request; waiting for response (%d messages).",
+            progress_label,
+            len(request_messages),
+        )
+        started = time.monotonic()
+        finished = threading.Event()
+
+        def report_wait() -> None:
+            while not finished.wait(REQUEST_PROGRESS_INTERVAL_SECONDS):
+                logger.info(
+                    "Gemma %s: still waiting for the API response (%.0f seconds).",
+                    progress_label,
+                    time.monotonic() - started,
+                )
+
+        heartbeat = threading.Thread(target=report_wait, daemon=True)
+        heartbeat.start()
+        try:
+            reply = client.complete(
+                request_messages,
+                schema_name=schema_name,
+                schema=schema,
+                temperature=temperature,
+                extra_body=GEMMA_EXTRA_BODY,
+            )
+        except GemmaAPIError:
+            logger.error(
+                "Gemma %s: request failed after %.1f seconds.",
+                progress_label,
+                time.monotonic() - started,
+            )
+            raise
+        finally:
+            finished.set()
+            heartbeat.join()
+        logger.info(
+            "Gemma %s: response received after %.1f seconds "
+            "(finish_reason=%s, %d characters).",
+            progress_label,
+            time.monotonic() - started,
+            reply.finish_reason or "unknown",
+            len(reply.content),
+        )
+        if reply.finish_reason not in OUTPUT_FAILURE_FINISH_REASONS:
+            self.messages.extend(
+                [user_message, {"role": "assistant", "content": reply.content}]
+            )
+            self._save_messages()
         return reply
 
     def _save_scene_chapter(
@@ -1164,10 +1224,8 @@ def _brief_from_metadata(
 ) -> dict[str, Any]:
     story_target = int(targets["STORY_TARGET_WORDS"])
     narration_target = int(targets["NARRATION_TARGET_WORDS"])
-    return {
+    brief = {
         "title": metadata["title"],
-        "mode": metadata["mode"],
-        "style_hint": metadata["style_hint"],
         "target_minutes": metadata["target_minutes"],
         "words_per_minute": metadata["words_per_minute"],
         "narration_target_words": narration_target,
@@ -1179,6 +1237,11 @@ def _brief_from_metadata(
             targets["MAX_CHAPTERS"],
         ],
     }
+    if "mode" in metadata:
+        brief["mode"] = normalize_mode(metadata["mode"])
+    if "style_hint" in metadata:
+        brief["style_hint"] = metadata["style_hint"]
+    return brief
 
 
 def _submission_from_saved(saved: dict[str, Any]) -> TTSJobSubmission:
@@ -1198,28 +1261,6 @@ def _submission_from_saved(saved: dict[str, Any]) -> TTSJobSubmission:
     return TTSJobSubmission(job_id, status, words, float(wait))
 
 
-def _join_continuations(parts: list[str]) -> str:
-    result = parts[0].rstrip()
-    for part in parts[1:]:
-        continuation = part.lstrip()
-        if not continuation:
-            continue
-        left_words = result.split()
-        right_words = continuation.split()
-        overlap = 0
-        for size in range(min(40, len(left_words), len(right_words)), 0, -1):
-            if [word.casefold() for word in left_words[-size:]] == [
-                word.casefold() for word in right_words[:size]
-            ]:
-                overlap = size
-                break
-        if overlap:
-            continuation = " ".join(right_words[overlap:])
-        if continuation:
-            result += (" " if result and not result.endswith(("\n", " ")) else "") + continuation
-    return result.strip()
-
-
 def _read_messages(path: Path) -> list[dict[str, str]]:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -1227,8 +1268,8 @@ def _read_messages(path: Path) -> list[dict[str, str]]:
         raise OSError(f"Could not read conversation history: {path}") from exc
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid conversation JSON in {path}.") from exc
-    if not isinstance(value, list) or not value:
-        raise ValueError(f"Conversation history in {path} must be a non-empty list.")
+    if not isinstance(value, list):
+        raise ValueError(f"Conversation history in {path} must be a list.")
     messages = []
     for index, item in enumerate(value):
         if (
@@ -1238,8 +1279,6 @@ def _read_messages(path: Path) -> list[dict[str, str]]:
         ):
             raise ValueError(f"Invalid message at index {index} in {path}.")
         messages.append({"role": item["role"], "content": item["content"]})
-    if messages[0]["role"] != "system":
-        raise ValueError(f"Conversation history in {path} must start with system.")
     return messages
 
 

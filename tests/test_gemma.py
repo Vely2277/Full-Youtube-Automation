@@ -1,6 +1,9 @@
+import io
 import json
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,13 +13,26 @@ import cv2
 import numpy as np
 
 from explainer_video.config import Settings
-from explainer_video.gemma import ChatReply, GemmaClient, GemmaValidationError, parse_json_response
+from explainer_video.gemma import (
+    ChatReply,
+    GemmaAPIError,
+    GemmaClient,
+    GemmaValidationError,
+    MAX_GENERATION_TOKENS,
+    OUTPUT_TOKEN_BUDGET,
+    REASONING_BUDGET_MESSAGE,
+    REASONING_BUDGET_TOKENS,
+    has_repetition_loop,
+    parse_json_response,
+)
+from explainer_video.gemma_cli import _choose_mode
 from explainer_video.gemma_project import GemmaProject
 from explainer_video.gemma_prompts import (
+    MODE_OPTIONS,
     STAGES,
     build_messages,
-    build_retry,
     mode_vars,
+    normalize_mode,
     size_vars,
 )
 from explainer_video.gemma_workflow import (
@@ -305,7 +321,6 @@ def make_project(root: Path) -> GemmaProject:
         "garden-story",
         "The Hidden Rooftop Garden",
         1.0,
-        mode="documentary",
     )
     (project.path / "00_research.txt").write_text(
         "Validated research: rooftop gardens can support plants and neighbors.",
@@ -334,18 +349,72 @@ class FakeSceneAssetClient:
 
 
 class GemmaTests(unittest.TestCase):
-    def test_client_sends_complete_history_without_application_token_cap(self):
+    def test_long_request_logs_waiting_heartbeat(self):
+        class SlowGemmaClient:
+            def complete(self, *args, **kwargs):
+                time.sleep(0.03)
+                return ChatReply(content="reply", finish_reason="stop")
+
+        with tempfile.TemporaryDirectory() as directory:
+            project = make_project(Path(directory))
+            with patch(
+                "explainer_video.gemma_project.REQUEST_PROGRESS_INTERVAL_SECONDS",
+                0.005,
+            ), self.assertLogs(
+                "explainer_video.gemma_project", level="INFO"
+            ) as progress:
+                project.send_chat(SlowGemmaClient(), "hello")
+
+        self.assertTrue(
+            any("still waiting for the API response" in item for item in progress.output)
+        )
+        self.assertTrue(any("response received" in item for item in progress.output))
+
+    def test_client_sets_reasoning_budget_and_generation_limit(self):
         settings = project_settings(Path("projects"))
         with patch("explainer_video.gemma.OpenAI") as openai:
             completion = openai.return_value.chat.completions.create
-            completion.return_value = SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        message=SimpleNamespace(content='{"ok": true}'),
-                        finish_reason="stop",
+
+            class CompletionStream:
+                def __enter__(self):
+                    return iter(
+                        [
+                            SimpleNamespace(
+                                choices=[
+                                    SimpleNamespace(
+                                        delta=SimpleNamespace(
+                                            content=None,
+                                            reasoning_content="discard this",
+                                        ),
+                                        finish_reason=None,
+                                    )
+                                ]
+                            ),
+                            SimpleNamespace(
+                                choices=[
+                                    SimpleNamespace(
+                                        delta=SimpleNamespace(
+                                            content='{"ok": true}',
+                                        ),
+                                        finish_reason=None,
+                                    )
+                                ]
+                            ),
+                            SimpleNamespace(
+                                choices=[
+                                    SimpleNamespace(
+                                        delta=SimpleNamespace(content=None),
+                                        finish_reason="stop",
+                                    )
+                                ]
+                            ),
+                        ]
                     )
-                ]
-            )
+
+                def __exit__(self, exc_type, exc_value, traceback):
+                    return False
+
+            completion.return_value = CompletionStream()
             client = GemmaClient(settings)
             messages = [
                 {"role": "system", "content": "system"},
@@ -353,7 +422,7 @@ class GemmaTests(unittest.TestCase):
                 {"role": "assistant", "content": "answer"},
                 {"role": "user", "content": "second"},
             ]
-            client.complete(
+            reply = client.complete(
                 messages,
                 schema_name="example",
                 schema={"type": "object"},
@@ -361,11 +430,68 @@ class GemmaTests(unittest.TestCase):
                 extra_body={"repetition_penalty": 1.1},
             )
             request = completion.call_args.kwargs
+        self.assertEqual(reply, ChatReply(content='{"ok": true}', finish_reason="stop"))
         self.assertEqual(request["messages"], messages)
         self.assertEqual(request["temperature"], 0.2)
-        self.assertEqual(request["extra_body"], {"repetition_penalty": 1.1})
-        self.assertNotIn("max_tokens", request)
+        self.assertEqual(
+            request["extra_body"],
+            {
+                "repetition_penalty": 1.1,
+                "reasoning_budget_tokens": REASONING_BUDGET_TOKENS,
+                "reasoning_budget_message": REASONING_BUDGET_MESSAGE,
+            },
+        )
+        self.assertTrue(request["stream"])
+        self.assertEqual(
+            MAX_GENERATION_TOKENS,
+            REASONING_BUDGET_TOKENS + OUTPUT_TOKEN_BUDGET,
+        )
+        self.assertEqual(
+            REASONING_BUDGET_MESSAGE,
+            "\n\nthinking budget exceeded, let's answer now\n",
+        )
+        self.assertEqual(request["max_tokens"], MAX_GENERATION_TOKENS)
         self.assertIn("response_format", request)
+
+    def test_streaming_stops_when_output_repeats(self):
+        repeated_line = (
+            "This exact sentence repeats enough words to reveal a stuck generation loop."
+        )
+        repeated_output = " ".join([repeated_line] * 3)
+        chunks = [
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content=repeated_output),
+                        finish_reason=None,
+                    )
+                ]
+            ),
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content="This later chunk must be discarded."),
+                        finish_reason="stop",
+                    )
+                ]
+            ),
+        ]
+
+        class CompletionStream:
+            def __enter__(self):
+                return iter(chunks)
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+        with patch("explainer_video.gemma.OpenAI") as openai:
+            openai.return_value.chat.completions.create.return_value = CompletionStream()
+            client = GemmaClient(project_settings(Path("projects")))
+            reply = client.complete([{"role": "user", "content": "Write an answer."}])
+
+        self.assertTrue(has_repetition_loop(repeated_output))
+        self.assertEqual(reply.finish_reason, "repetition")
+        self.assertNotIn("later chunk", reply.content)
 
     def test_parse_json_response_extracts_object_and_ignores_fences_and_think(self):
         payload = parse_json_response(
@@ -377,14 +503,13 @@ class GemmaTests(unittest.TestCase):
         with self.assertRaisesRegex(GemmaValidationError, "incomplete"):
             parse_json_response('{"value": "unfinished"')
 
-    def test_prompt_templates_render_every_stage_and_retry(self):
+    def test_prompt_templates_render_every_stage(self):
         values = {
-            **mode_vars("what_if"),
+            **mode_vars(4),
             **size_vars(30.0),
             "TITLE": "Test",
             "RESEARCH": "Validated facts",
             "STORY": "story",
-            "STYLE_HINT": "none",
             "NAME_LIST": "names",
             "CHAPTERS_LIST": "chapters",
             "FULL_SCRIPT": "script",
@@ -404,17 +529,23 @@ class GemmaTests(unittest.TestCase):
             messages = build_messages(stage, **values)
             self.assertEqual([message["role"] for message in messages], ["system", "user"])
             self.assertNotIn("{TITLE}", messages[0]["content"] + messages[1]["content"])
-        repair = build_retry(
-            "story_length",
-            ACTUAL_WORDS=100,
-            TARGET_WORDS=200,
-            MIN_WORDS=170,
-            MAX_WORDS=230,
-        )
-        self.assertIn("100 words", repair)
-        self.assertIn("200 words", repair)
 
-    def test_stage_zero_creates_empty_research_and_targets(self):
+    def test_numeric_modes_select_the_original_mode_guides(self):
+        self.assertEqual(MODE_OPTIONS["1"][0], "documentary")
+        self.assertEqual(MODE_OPTIONS["4"][0], "what_if")
+        self.assertEqual(normalize_mode("4"), "what_if")
+        self.assertIn("MODE: what-if scenario.", mode_vars(4)["STORY_GUIDE"])
+
+    def test_cli_displays_numbered_modes_and_accepts_a_number(self):
+        output = io.StringIO()
+        with patch("builtins.input", side_effect=["0", "4"]), redirect_stdout(output):
+            mode = _choose_mode(None)
+        self.assertEqual(mode, "what_if")
+        self.assertIn("Documentary = 1", output.getvalue())
+        self.assertIn("What if = 4", output.getvalue())
+        self.assertIn("Invalid choice", output.getvalue())
+
+    def test_stage_zero_creates_optional_notes_targets_and_default_mode(self):
         with tempfile.TemporaryDirectory() as directory:
             project = GemmaProject.create(
                 project_settings(Path(directory)),
@@ -429,27 +560,60 @@ class GemmaTests(unittest.TestCase):
             self.assertEqual(brief["narration_target_words"], 4350)
             self.assertEqual(brief["story_target_words"], 5220)
             self.assertEqual(brief["story_word_range"], [4437, 6003])
+            self.assertEqual(brief["mode"], "documentary")
+            self.assertEqual(brief["style_hint"], "none")
             loaded = GemmaProject.load(project.settings, "garden-story")
             self.assertEqual(loaded.messages, project.messages)
 
-    def test_story_requires_research_and_retries_measured_word_count(self):
+    def test_story_needs_no_research_and_retries_measured_word_count(self):
         with tempfile.TemporaryDirectory() as directory:
             project = GemmaProject.create(
-                project_settings(Path(directory)), "garden-story", "Garden", 1.0
+                project_settings(Path(directory)),
+                "garden-story",
+                "Garden",
+                1.0,
+                mode=4,
             )
-            with self.assertRaisesRegex(ValueError, "00_research.txt"):
-                project.generate_story(FakeGemmaClient([]))
-            (project.path / "00_research.txt").write_text("Verified facts.", encoding="utf-8")
             valid = sample_story()
             fake = FakeGemmaClient(["too short", valid])
-            result = project.generate_story(fake)
+            with self.assertLogs(
+                "explainer_video.gemma_project", level="INFO"
+            ) as progress:
+                result = project.generate_story(fake)
             self.assertEqual(result, valid)
             self.assertEqual(len(fake.calls), 2)
-            retry_text = " ".join(fake.calls[1]["messages"][-1]["content"].split())
-            self.assertIn("contained 2 words", retry_text)
+            first_prompt = fake.calls[0]["messages"][-1]["content"]
+            self.assertIn("No additional story notes were supplied.", first_prompt)
+            self.assertIn("MODE: what-if scenario.", first_prompt)
+            self.assertNotIn("exceptional long-form creative writer", first_prompt)
+            self.assertEqual(fake.calls[1]["messages"][-1]["content"], first_prompt)
             self.assertTrue((project.path / "01_story.md").is_file())
+            loaded = GemmaProject.load(project.settings, "garden-story")
+            self.assertEqual(loaded.metadata["mode"], "what_if")
+            output = "\n".join(progress.output)
+            self.assertIn("sending API request", output)
+            self.assertIn("response received", output)
+            self.assertIn("story attempt 1/5", output)
+            self.assertIn("story attempt 2/5", output)
 
-    def test_story_truncation_continues_before_accepting_text(self):
+    def test_api_failure_logs_elapsed_request_and_preserves_project(self):
+        class FailingGemmaClient:
+            def complete(self, *args, **kwargs):
+                raise GemmaAPIError("Connection error")
+
+        with tempfile.TemporaryDirectory() as directory:
+            project = make_project(Path(directory))
+            with self.assertLogs(
+                "explainer_video.gemma_project", level="INFO"
+            ) as progress:
+                with self.assertRaisesRegex(GemmaAPIError, "Connection error"):
+                    project.generate_story(FailingGemmaClient())
+
+            self.assertTrue(any("sending API request" in item for item in progress.output))
+            self.assertTrue(any("request failed after" in item for item in progress.output))
+            self.assertFalse((project.path / "01_story.md").exists())
+
+    def test_story_truncation_retries_with_the_original_prompt(self):
         with tempfile.TemporaryDirectory() as directory:
             project = GemmaProject.create(
                 project_settings(Path(directory)), "garden-story", "Garden", 1.0
@@ -458,19 +622,78 @@ class GemmaTests(unittest.TestCase):
             story = sample_story()
             words = story.split()
             first = " ".join(words[:80])
-            second = " ".join(words[80:])
             fake = FakeGemmaClient(
                 [
                     ChatReply(first, "length"),
-                    ChatReply(second, "stop"),
+                    ChatReply(story, "stop"),
                 ]
             )
             result = project.generate_story(fake)
             self.assertEqual(count_words(result), count_words(story))
-            continuation_text = " ".join(
-                fake.calls[1]["messages"][-1]["content"].split()
+            self.assertEqual(
+                [
+                    message["content"]
+                    for message in project.messages
+                    if message["role"] == "assistant"
+                ],
+                [story],
             )
-            self.assertIn("Continue from the exact point", continuation_text)
+            self.assertEqual(
+                fake.calls[1]["messages"][-1]["content"],
+                fake.calls[0]["messages"][-1]["content"],
+            )
+
+    def test_truncated_story_is_retried_only_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = GemmaProject.create(
+                project_settings(Path(directory)), "garden-story", "Garden", 1.0
+            )
+            (project.path / "00_research.txt").write_text("Verified facts.", encoding="utf-8")
+            fake = FakeGemmaClient(
+                [
+                    ChatReply("partial story", "length"),
+                    ChatReply("partial story again", "length"),
+                    ChatReply(sample_story(), "stop"),
+                ]
+            )
+
+            with self.assertRaisesRegex(GemmaValidationError, "after 2 attempts"):
+                project.generate_story(fake)
+
+            self.assertEqual(len(fake.calls), 2)
+            self.assertFalse((project.path / "01_story.md").exists())
+            self.assertEqual(project.messages, [])
+
+    def test_repeated_story_output_retries_from_the_original_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = GemmaProject.create(
+                project_settings(Path(directory)), "garden-story", "Garden", 1.0
+            )
+            (project.path / "00_research.txt").write_text("Verified facts.", encoding="utf-8")
+            story = sample_story()
+            fake = FakeGemmaClient(
+                [
+                    ChatReply("repeated partial output", "repetition"),
+                    ChatReply(story, "stop"),
+                ]
+            )
+
+            result = project.generate_story(fake)
+
+            self.assertEqual(result, story)
+            self.assertEqual(len(fake.calls), 2)
+            self.assertEqual(
+                fake.calls[1]["messages"][-1]["content"],
+                fake.calls[0]["messages"][-1]["content"],
+            )
+            self.assertEqual(
+                [
+                    message["content"]
+                    for message in project.messages
+                    if message["role"] == "assistant"
+                ],
+                [story],
+            )
 
     def test_bible_validation_enforces_required_fields_and_alias_uniqueness(self):
         bible = sample_bible()
@@ -626,8 +849,8 @@ class GemmaTests(unittest.TestCase):
             )
             self.assertTrue((loaded.path / "05_tts_job.json").is_file())
             self.assertEqual(fake_tts.submitted_path, loaded.path / "04_full_script.txt")
-            self.assertEqual(fake.calls[1]["messages"][0]["role"], "system")
-            self.assertGreater(len(fake.calls[-1]["messages"]), 10)
+            self.assertEqual(fake.calls[1]["messages"][0]["role"], "user")
+            self.assertEqual(len(fake.calls[-1]["messages"]), 1)
             self.assertIsNotNone(fake.calls[2]["schema"])
             self.assertEqual(fake.calls[5]["schema_name"], None)
             self.assertEqual(
@@ -648,7 +871,7 @@ class GemmaTests(unittest.TestCase):
             bad = sample_scene_payload(chapter_text)
             bad["scenes"][0]["setting_id"] = "SET_UNKNOWN"
             fake = FakeGemmaClient([bad, bad, bad, bad])
-            with self.assertRaisesRegex(GemmaValidationError, "after 3 retries"):
+            with self.assertRaisesRegex(GemmaValidationError, "after 4 attempts"):
                 project.generate_scene_chapter(fake)
             self.assertFalse((project.path / "06_scenes" / "C01.json").exists())
             self.assertEqual(len(fake.calls), 4)
