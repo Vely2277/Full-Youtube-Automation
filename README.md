@@ -88,7 +88,9 @@ target. Story acceptance is within ±15% of target and narration within ±10%.
 Repeated output is stopped while streaming. Truncated or repeated responses are
 discarded and retried once from the original prompt; other invalid responses may
 receive up to three retries. Failed partial output is not saved as conversation
-history or as a project artifact.
+history or as a project artifact. Narration word-count retries add the measured
+count, accepted range, and target to the original prompt and request a full rewrite,
+not a continuation.
 
 Chapter plans use exact story openings to slice the source story without loss.
 Narration is written as one complete script, then split using exact openings. Each

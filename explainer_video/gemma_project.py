@@ -73,6 +73,24 @@ PROJECT_SLUG_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
 logger = logging.getLogger(__name__)
 
 
+def _voiceover_length_retry_prompt(
+    initial_prompt: str,
+    *,
+    actual_words: int,
+    target_words: int,
+) -> str:
+    minimum, maximum = word_range(target_words, 0.10)
+    retry_note = (
+        f"The previous draft had {actual_words} words. The required range is "
+        f"{minimum}–{maximum}; the target is {target_words}.\n"
+        "Rewrite the complete voiceover from the beginning, following all original "
+        "narration instructions and the supplied story. Aim towards the target; do "
+        "not continue the previous draft, pad, or repeat content. Preserve the "
+        "required narration format. Output only the replacement voiceover."
+    )
+    return f"{initial_prompt}\n\n{retry_note}"
+
+
 def _retry_after_failure(
     reply: ChatReply,
     *,
@@ -824,11 +842,13 @@ class GemmaProject:
         output_retry_used = False
         validation_retries = 0
         attempts_made = 0
+        retry_prompt = initial_prompt
         for attempt in range(MAX_TOTAL_ATTEMPTS):
             attempts_made = attempt + 1
+            text: str | None = None
             reply = self._send(
                 client,
-                initial_prompt,
+                retry_prompt,
                 temperature=STAGES[stage]["temperature"],
                 progress_label=(
                     f"{stage} attempt {attempts_made}/{MAX_TOTAL_ATTEMPTS}"
@@ -844,6 +864,15 @@ class GemmaProject:
                 return validate_narration_text(text, target_words)
             except GemmaValidationError as exc:
                 last_error = exc
+                if stage == "narration" and text is not None:
+                    actual_words = count_words(text)
+                    minimum, maximum = word_range(target_words, 0.10)
+                    if not minimum <= actual_words <= maximum:
+                        retry_prompt = _voiceover_length_retry_prompt(
+                            initial_prompt,
+                            actual_words=actual_words,
+                            target_words=target_words,
+                        )
                 retry, output_retry_used, validation_retries = _retry_after_failure(
                     reply,
                     output_retry_used=output_retry_used,

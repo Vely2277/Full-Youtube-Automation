@@ -695,6 +695,41 @@ class GemmaTests(unittest.TestCase):
                 [story],
             )
 
+    def test_narration_length_retry_adds_count_feedback_to_original_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = make_project(Path(directory))
+            project.generate_story(FakeGemmaClient([sample_story()]))
+            project.generate_bible(FakeGemmaClient([sample_bible()]))
+            project.plan_chapters(FakeGemmaClient([sample_chapter_plan()]))
+            short_narration = _fixed_words(
+                "At sunrise Maya measured the empty rooftop beside the old water tank",
+                120,
+                "narration",
+            )
+            fake = FakeGemmaClient([short_narration, sample_narration()])
+
+            narration = project.generate_narration(fake)
+
+            first_prompt = fake.calls[0]["messages"][-1]["content"]
+            retry_prompt = fake.calls[1]["messages"][-1]["content"]
+            self.assertEqual(narration, sample_narration())
+            self.assertNotIn("The previous draft had", first_prompt)
+            self.assertTrue(
+                retry_prompt.startswith(
+                    first_prompt
+                    + "\n\nThe previous draft had 120 words. The required range "
+                    "is 131–159; the target is 145.\n"
+                )
+            )
+            self.assertIn(
+                "Rewrite the complete voiceover from the beginning",
+                retry_prompt,
+            )
+            self.assertIn(
+                "Output only the replacement voiceover.",
+                retry_prompt,
+            )
+
     def test_bible_validation_enforces_required_fields_and_alias_uniqueness(self):
         bible = sample_bible()
         self.assertEqual(validate_bible(bible), bible)
