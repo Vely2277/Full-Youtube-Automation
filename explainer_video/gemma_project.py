@@ -62,6 +62,7 @@ from explainer_video.gemma_workflow import (
 )
 from explainer_video.renderer import (
     animation_frames,
+    animation_phase_frame_counts,
     fit_image,
     read_color_image,
     read_depth_map,
@@ -828,6 +829,16 @@ class GemmaProject:
                 depth_u8 = read_depth_map(
                     depth_path.read_bytes(), settings.width, settings.height
                 )
+                (
+                    drawing_frames,
+                    bw_hold_frames,
+                    color_wipe_frames,
+                    final_hold_frames,
+                ) = animation_phase_frame_counts(
+                    scene["start_time_ms"],
+                    scene["end_time_ms"],
+                    settings.fps,
+                )
                 frames = animation_frames(
                     color_bgr,
                     depth_u8,
@@ -837,13 +848,11 @@ class GemmaProject:
                     brush_stride=settings.brush_stride,
                     points_per_frame=settings.points_per_frame,
                     morphology_kernel=settings.morphology_kernel,
-                    drawing_frames=max(
-                        2, round(settings.drawing_duration_seconds * settings.fps)
-                    ),
+                    drawing_frames=drawing_frames,
                     drawing_region_count=settings.drawing_region_count,
-                    bw_hold_frames=settings.bw_hold_frames,
-                    color_wipe_frames=settings.color_wipe_frames,
-                    final_hold_frames=settings.final_hold_frames,
+                    bw_hold_frames=bw_hold_frames,
+                    color_wipe_frames=color_wipe_frames,
+                    final_hold_frames=final_hold_frames,
                 )
                 with tempfile.TemporaryDirectory(
                     prefix=".render-", dir=scene_dir

@@ -957,22 +957,27 @@ class GemmaTests(unittest.TestCase):
                     "source_chapter_indices": [1],
                     "text": f"Scene {index}",
                     "final_image_prompt": f"Detailed image prompt {index}",
-                    "start_time_ms": (index - 1) * 1000,
-                    "end_time_ms": index * 1000,
-                    "duration_ms": 1000,
+                    "start_time_ms": (index - 1) * 3000,
+                    "end_time_ms": index * 3000,
+                    "duration_ms": 3000,
                 }
                 for index in range(1, 3)
             ]
             client = FakeSceneAssetClient(image_failures=1, depth_failures=4)
+            animation_calls = []
 
             def fake_encode_mp4(frames, output_path, width, height, fps):
                 client.events.append(("render", Path(output_path).parent.parent.name))
                 Path(output_path).write_bytes(b"mock mp4")
                 return 1
 
+            def fake_animation_frames(color_bgr, depth_u8, **kwargs):
+                animation_calls.append(kwargs)
+                return [np.zeros((18, 32, 3), dtype=np.uint8)]
+
             with patch.object(project, "compile_prompts", return_value=prompts), patch(
                 "explainer_video.gemma_project.animation_frames",
-                return_value=[np.zeros((18, 32, 3), dtype=np.uint8)],
+                side_effect=fake_animation_frames,
             ), patch(
                 "explainer_video.gemma_project.encode_mp4",
                 side_effect=fake_encode_mp4,
@@ -1036,6 +1041,19 @@ class GemmaTests(unittest.TestCase):
                 ["image", "depth", "render"],
             )
             self.assertEqual(len(client.image_prompts), 4)
+            self.assertEqual(len(animation_calls), 3)
+            self.assertTrue(
+                all(
+                    (
+                        call["drawing_frames"],
+                        call["bw_hold_frames"],
+                        call["color_wipe_frames"],
+                        call["final_hold_frames"],
+                    )
+                    == (2, 1, 1, 2)
+                    for call in animation_calls
+                )
+            )
             self.assertTrue(
                 any("Image confirmed and saved" in line for line in captured_logs.output)
             )

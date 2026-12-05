@@ -130,6 +130,13 @@ receives the compiled text prompt only; it does not receive character or setting
 reference images. Audio mood/SFX cue generation is defined in the prompt suite but
 is not part of this active workflow.
 
+Scene render duration comes from the timed scene start and end. The animation
+phases use these duration tiers, in draw / B&W hold / color wipe / final hold
+order: short (3.0 to under 4.5 seconds) 40/15/17/28%; medium (4.5 through 8 seconds)
+35/13/27/25%; long (over 8 seconds) 32/13/27/28%. Frame boundaries are rounded
+from the absolute scene timestamps, and phase frames use largest-remainder
+allocation so their total exactly matches the scene's frame budget.
+
 Use the saved project chat or inspect progress with:
 
 ```powershell

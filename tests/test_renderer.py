@@ -6,6 +6,7 @@ import numpy as np
 from explainer_video.renderer import (
     _ordered_piece_ids,
     animation_frames,
+    animation_phase_frame_counts,
     make_bw_frame,
     read_depth_map,
     segment_image_pieces,
@@ -14,6 +15,33 @@ from explainer_video.renderer import (
 
 
 class RendererTests(unittest.TestCase):
+    def test_animation_phase_percentages_fill_srt_frame_budget_by_tier(self):
+        examples = (
+            (0, 3000, (29, 11, 12, 20)),
+            (0, 4500, (38, 14, 29, 27)),
+            (0, 5000, (42, 16, 32, 30)),
+            (0, 8000, (67, 25, 52, 48)),
+            (0, 8030, (62, 25, 52, 54)),
+            (0, 10000, (77, 31, 65, 67)),
+            (0, 12000, (92, 37, 78, 81)),
+            (4920, 12240, (62, 23, 47, 44)),
+        )
+
+        for start_ms, end_ms, expected in examples:
+            with self.subTest(start_ms=start_ms, end_ms=end_ms):
+                counts = animation_phase_frame_counts(start_ms, end_ms, fps=24)
+                start_frame = (start_ms * 24 + 500) // 1000
+                end_frame = (end_ms * 24 + 500) // 1000
+
+                self.assertEqual(counts, expected)
+                self.assertEqual(sum(counts), end_frame - start_frame)
+
+    def test_animation_phase_frame_budget_rejects_timing_with_too_few_frames(self):
+        with self.assertRaisesRegex(ValueError, "too few frames"):
+            animation_phase_frame_counts(0, 3000, fps=1)
+        with self.assertRaisesRegex(ValueError, "shorter than 3 seconds"):
+            animation_phase_frame_counts(0, 2999, fps=24)
+
     def test_depth_masks_are_complementary_and_threshold_polarity_is_explicit(self):
         depth = np.array([[0, 255], [64, 192]], dtype=np.uint8)
 

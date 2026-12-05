@@ -421,6 +421,58 @@ def _color_wipe_frames(
         yield frame
 
 
+def animation_phase_frame_counts(
+    start_time_ms: int, end_time_ms: int, fps: int
+) -> tuple[int, int, int, int]:
+    if start_time_ms < 0 or end_time_ms <= start_time_ms:
+        raise ValueError(
+            "Scene render timing must have a nonnegative start and positive duration."
+        )
+    if fps <= 0:
+        raise ValueError("FPS must be greater than zero.")
+
+    duration_ms = end_time_ms - start_time_ms
+    if duration_ms < 3000:
+        raise ValueError(
+            "Scene durations shorter than 3 seconds must be merged before rendering."
+        )
+    if duration_ms < 4500:
+        percentages = (40, 15, 17, 28)
+    elif duration_ms <= 8000:
+        percentages = (35, 13, 27, 25)
+    else:
+        percentages = (32, 13, 27, 28)
+
+    start_frame = (start_time_ms * fps + 500) // 1000
+    end_frame = (end_time_ms * fps + 500) // 1000
+    total_frames = end_frame - start_frame
+    if total_frames <= 0:
+        raise ValueError("Scene timing is shorter than one render frame.")
+
+    weighted_frames = [total_frames * percentage for percentage in percentages]
+    phase_frames = [weighted // 100 for weighted in weighted_frames]
+    remaining_frames = total_frames - sum(phase_frames)
+    remainder_order = sorted(
+        range(len(percentages)),
+        key=lambda index: weighted_frames[index] % 100,
+        reverse=True,
+    )
+    for index in remainder_order[:remaining_frames]:
+        phase_frames[index] += 1
+
+    if phase_frames[0] < 2 or phase_frames[2] < 1:
+        raise ValueError(
+            f"Scene duration {duration_ms} ms at {fps} FPS leaves too few "
+            "frames for drawing and the color wipe."
+        )
+    return (
+        phase_frames[0],
+        phase_frames[1],
+        phase_frames[2],
+        phase_frames[3],
+    )
+
+
 def animation_frames(
     color_bgr: np.ndarray,
     depth_u8: np.ndarray,
