@@ -12,11 +12,11 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, TypeVar
 
 import cv2
 
-from explainer_video.api import ServiceClient
+from explainer_video.api import APIContractError, ServiceClient
 from explainer_video.config import Settings
 from explainer_video.gemma import (
     ChatReply,
@@ -81,6 +81,7 @@ MAX_TOTAL_ATTEMPTS = MAX_RETRIES + MAX_OUTPUT_FAILURE_RETRIES + 1
 REQUEST_PROGRESS_INTERVAL_SECONDS = 30.0
 PROJECT_SLUG_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 class GemmaCompletionClient(Protocol):
@@ -99,6 +100,42 @@ class SceneAssetService(Protocol):
     def generate_image(self, prompt: str) -> bytes: ...
 
     def estimate_depth(self, image_bytes: bytes, filename: str) -> bytes: ...
+
+
+def _retry_scene_asset_request(
+    stage: str,
+    asset_id: str,
+    request: Callable[[], bytes],
+    validate: Callable[[bytes], _T],
+) -> _T:
+    max_attempts = MAX_RETRIES + 1
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = request()
+            try:
+                return validate(response)
+            except ValueError as exc:
+                raise APIContractError(
+                    f"{stage} API returned an invalid image: {exc}"
+                ) from exc
+        except APIContractError as exc:
+            if attempt == max_attempts:
+                raise RuntimeError(
+                    f"{stage} for {asset_id} failed after {max_attempts} "
+                    f"attempts: {exc}"
+                ) from exc
+            delay = min(2 ** (attempt - 1), 8)
+            logger.warning(
+                "%s for %s failed on attempt %d/%d: %s. Retrying in %d seconds.",
+                stage,
+                asset_id,
+                attempt,
+                max_attempts,
+                exc,
+                delay,
+            )
+            time.sleep(delay)
+    raise RuntimeError(f"{stage} for {asset_id} ended without a result.")
 
 
 def _voiceover_length_retry_prompt(
@@ -573,7 +610,9 @@ class GemmaProject:
         prompts = self.compile_prompts(gemma_client)
         assets_root = self.path / "08_scene_assets"
         assets_root.mkdir(exist_ok=True)
-        completed: list[dict[str, str]] = []
+        scene_assets: list[
+            tuple[dict[str, Any], str, Path, Path, Path, Path]
+        ] = []
 
         for scene in prompts:
             asset_id = f"C{scene['chapter_index']:02d}_{scene['scene_id']}"
@@ -584,64 +623,211 @@ class GemmaProject:
             manifest_path = scene_dir / "scene_manifest.json"
             asset_manifest = _scene_asset_manifest(scene)
             if scene_dir.exists():
-                if (
-                    all(
-                        path.is_file()
-                        for path in (
-                            source_path,
-                            depth_path,
-                            video_path,
-                            manifest_path,
+                if manifest_path.is_file():
+                    if _read_json_object(manifest_path) != asset_manifest:
+                        raise FileExistsError(
+                            "Scene asset folder does not match the current "
+                            f"prompt and timing: {scene_dir}"
                         )
+                elif any(scene_dir.iterdir()):
+                    raise FileExistsError(
+                        "Scene asset folder has files but no matching manifest: "
+                        f"{scene_dir}"
                     )
-                    and _read_json_object(manifest_path) == asset_manifest
-                ):
-                    completed.append(
-                        {
-                            "scene_id": scene["scene_id"],
-                            "chapter_index": str(scene["chapter_index"]),
-                            "source_path": str(source_path.relative_to(self.path)),
-                            "depth_path": str(depth_path.relative_to(self.path)),
-                            "video_path": str(video_path.relative_to(self.path)),
-                        }
+            _atomic_write_json(manifest_path, asset_manifest)
+            scene_assets.append(
+                (
+                    scene,
+                    asset_id,
+                    scene_dir,
+                    source_path,
+                    depth_path,
+                    video_path,
+                )
+            )
+
+        logger.info("Stage 1/3: generating and saving %d scene images.", len(prompts))
+        for index, (
+            scene,
+            asset_id,
+            _,
+            source_path,
+            depth_path,
+            video_path,
+        ) in enumerate(scene_assets, start=1):
+            if source_path.exists() and not source_path.is_file():
+                raise FileExistsError(f"Scene image path is not a file: {source_path}")
+            if source_path.is_file():
+                try:
+                    color_bgr = read_color_image(source_path.read_bytes())
+                except ValueError as exc:
+                    logger.warning(
+                        "Saved image for %s is invalid (%s); generating it again.",
+                        asset_id,
+                        exc,
+                    )
+                else:
+                    if color_bgr.shape == (settings.height, settings.width, 3):
+                        logger.info(
+                            "Image confirmed (already saved) %d/%d: %s",
+                            index,
+                            len(prompts),
+                            source_path,
+                        )
+                        continue
+                    logger.warning(
+                        "Saved image for %s has unexpected dimensions; "
+                        "generating it again.",
+                        asset_id,
+                    )
+                source_path.unlink()
+
+            for dependent_path in (depth_path, video_path):
+                if dependent_path.exists():
+                    if not dependent_path.is_file():
+                        raise FileExistsError(
+                            f"Dependent scene asset path is not a file: "
+                            f"{dependent_path}"
+                        )
+                    dependent_path.unlink()
+
+            color_bgr = _retry_scene_asset_request(
+                "Image generation",
+                asset_id,
+                lambda scene=scene: service.generate_image(
+                    scene["final_image_prompt"]
+                ),
+                lambda image_bytes: fit_image(
+                    read_color_image(image_bytes), settings.width, settings.height
+                ),
+            )
+            source_ok, encoded_source = cv2.imencode(".png", color_bgr)
+            if not source_ok:
+                raise RuntimeError(
+                    f"Could not encode the normalized source for {asset_id}."
+                )
+            _atomic_write_bytes(source_path, encoded_source.tobytes())
+            try:
+                saved_color = read_color_image(source_path.read_bytes())
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"Saved image for {asset_id} could not be verified."
+                ) from exc
+            if saved_color.shape != (settings.height, settings.width, 3):
+                raise RuntimeError(
+                    f"Saved image for {asset_id} has unexpected dimensions."
+                )
+            logger.info(
+                "Image confirmed and saved %d/%d: %s",
+                index,
+                len(prompts),
+                source_path,
+            )
+
+        logger.info(
+            "Stage 2/3: generating and saving %d scene depth maps.", len(prompts)
+        )
+        for index, (
+            _,
+            asset_id,
+            _,
+            source_path,
+            depth_path,
+            video_path,
+        ) in enumerate(scene_assets, start=1):
+            if depth_path.exists() and not depth_path.is_file():
+                raise FileExistsError(f"Scene depth path is not a file: {depth_path}")
+            if depth_path.is_file():
+                try:
+                    depth_u8 = read_depth_map(
+                        depth_path.read_bytes(), settings.width, settings.height
+                    )
+                except ValueError as exc:
+                    logger.warning(
+                        "Saved depth map for %s is invalid (%s); generating it again.",
+                        asset_id,
+                        exc,
+                    )
+                    depth_path.unlink()
+                else:
+                    depth_ok, encoded_depth = cv2.imencode(".png", depth_u8)
+                    if not depth_ok:
+                        raise RuntimeError(
+                            f"Could not normalize the saved depth map for {asset_id}."
+                        )
+                    _atomic_write_bytes(depth_path, encoded_depth.tobytes())
+                    logger.info(
+                        "Depth map confirmed (already saved) %d/%d: %s",
+                        index,
+                        len(prompts),
+                        depth_path,
                     )
                     continue
-                raise FileExistsError(
-                    "Scene asset folder is incomplete or does not match the "
-                    "current prompt and timing; it will not be reused or "
-                    f"overwritten: "
-                    f"{scene_dir}"
-                )
 
-            with tempfile.TemporaryDirectory(
-                prefix=f".{asset_id}-", dir=assets_root
-            ) as temporary:
-                temporary_dir = Path(temporary)
-                source_bytes = service.generate_image(scene["final_image_prompt"])
-                color_bgr = fit_image(
-                    read_color_image(source_bytes), settings.width, settings.height
-                )
-                source_ok, encoded_source = cv2.imencode(".png", color_bgr)
-                if not source_ok:
-                    raise RuntimeError(
-                        f"Could not encode the normalized source for {asset_id}."
+            if video_path.exists():
+                if not video_path.is_file():
+                    raise FileExistsError(
+                        f"Scene video path is not a file: {video_path}"
                     )
-                source_png = encoded_source.tobytes()
-                (temporary_dir / "source.png").write_bytes(source_png)
+                video_path.unlink()
 
-                depth_bytes = service.estimate_depth(
-                    source_png, f"{asset_id}.png"
-                )
-                depth_u8 = read_depth_map(
+            depth_u8 = _retry_scene_asset_request(
+                "Depth estimation",
+                asset_id,
+                lambda: service.estimate_depth(
+                    source_path.read_bytes(), f"{asset_id}.png"
+                ),
+                lambda depth_bytes: read_depth_map(
                     depth_bytes, settings.width, settings.height
+                ),
+            )
+            depth_ok, encoded_depth = cv2.imencode(".png", depth_u8)
+            if not depth_ok:
+                raise RuntimeError(
+                    f"Could not encode the normalized depth map for {asset_id}."
                 )
-                depth_ok, encoded_depth = cv2.imencode(".png", depth_u8)
-                if not depth_ok:
-                    raise RuntimeError(
-                        f"Could not encode the normalized depth map for {asset_id}."
-                    )
-                (temporary_dir / "depth.png").write_bytes(encoded_depth.tobytes())
+            _atomic_write_bytes(depth_path, encoded_depth.tobytes())
+            try:
+                read_depth_map(
+                    depth_path.read_bytes(), settings.width, settings.height
+                )
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"Saved depth map for {asset_id} could not be verified."
+                ) from exc
+            logger.info(
+                "Depth map confirmed and saved %d/%d: %s",
+                index,
+                len(prompts),
+                depth_path,
+            )
 
+        logger.info("Stage 3/3: rendering %d scene videos.", len(prompts))
+        completed: list[dict[str, str]] = []
+        for index, (
+            scene,
+            asset_id,
+            scene_dir,
+            source_path,
+            depth_path,
+            video_path,
+        ) in enumerate(scene_assets, start=1):
+            if video_path.exists() and not video_path.is_file():
+                raise FileExistsError(f"Scene video path is not a file: {video_path}")
+            if video_path.is_file() and video_path.stat().st_size > 0:
+                logger.info(
+                    "Scene video confirmed (already rendered) %d/%d: %s",
+                    index,
+                    len(prompts),
+                    video_path,
+                )
+            else:
+                if video_path.exists():
+                    video_path.unlink()
+                color_bgr = read_color_image(source_path.read_bytes())
+                depth_u8 = read_depth_map(
+                    depth_path.read_bytes(), settings.width, settings.height
+                )
                 frames = animation_frames(
                     color_bgr,
                     depth_u8,
@@ -659,18 +845,31 @@ class GemmaProject:
                     color_wipe_frames=settings.color_wipe_frames,
                     final_hold_frames=settings.final_hold_frames,
                 )
-                encode_mp4(
-                    frames,
-                    temporary_dir / "reveal.mp4",
-                    settings.width,
-                    settings.height,
-                    settings.fps,
+                with tempfile.TemporaryDirectory(
+                    prefix=".render-", dir=scene_dir
+                ) as temporary:
+                    temporary_video = Path(temporary) / "reveal.mp4"
+                    encode_mp4(
+                        frames,
+                        temporary_video,
+                        settings.width,
+                        settings.height,
+                        settings.fps,
+                    )
+                    if (
+                        not temporary_video.is_file()
+                        or temporary_video.stat().st_size == 0
+                    ):
+                        raise RuntimeError(
+                            f"Renderer did not produce a valid video for {asset_id}."
+                        )
+                    os.replace(temporary_video, video_path)
+                logger.info(
+                    "Scene video rendered %d/%d: %s",
+                    index,
+                    len(prompts),
+                    video_path,
                 )
-                _atomic_write_json(
-                    temporary_dir / "scene_manifest.json",
-                    asset_manifest,
-                )
-                os.replace(temporary_dir, scene_dir)
 
             completed.append(
                 {

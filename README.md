@@ -113,16 +113,22 @@ setting and character descriptions, temporary state, and the scene-specific visu
 description; narration is never included in the image prompt.
 
 `generate-scene-assets` sends each compiled prompt individually to the configured
-image API, normalizes the source PNG, requests its depth map, then uses the local
-renderer to save a reveal MP4 beside the source and depth PNG under
-`08_scene_assets/Cxx_Sxxx/`. Completed scenes are skipped on reruns; failed work
-for an individual scene is staged and discarded, so earlier completed scenes are
-preserved. Each asset folder records its source scenes, prompt, and timing; reruns
-reuse assets only when that manifest still matches, preventing pre-merge or
-out-of-date renders from being mistaken for the current scene. The current image
-API accepts prompts only; it does not pass character or setting reference images.
-Audio mood/SFX cue generation is defined in the prompt suite but is not part of
-this active workflow.
+image API in three resumable passes: it first generates, validates, and saves every
+source PNG; then generates and saves each matching depth map; finally, it renders
+all scene videos locally. Assets are stored under
+`08_scene_assets/Cxx_Sxxx/`. A generated image is confirmed in the command output
+only after its saved PNG can be decoded at the configured dimensions. Image and
+depth requests retry up to three times after the initial attempt when the service
+fails or returns invalid image data; if all four attempts fail, the command stops
+with an explicit error and preserves assets already saved for the next run.
+Completed stage outputs are reused on reruns, and renders are written to temporary
+files before being saved, so a failed later stage does not require regenerating
+earlier assets. Each asset folder records its source scenes, prompt, and timing;
+assets are reused only when that manifest still matches, preventing pre-merge or
+out-of-date renders from being mistaken for the current scene. The image API
+receives the compiled text prompt only; it does not receive character or setting
+reference images. Audio mood/SFX cue generation is defined in the prompt suite but
+is not part of this active workflow.
 
 Use the saved project chat or inspect progress with:
 

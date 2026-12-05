@@ -13,6 +13,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
+from explainer_video.api import APIContractError
 from explainer_video.config import Settings
 from explainer_video.gemma import (
     ChatReply,
@@ -371,20 +372,31 @@ def make_project(root: Path) -> GemmaProject:
 
 
 class FakeSceneAssetClient:
-    def __init__(self):
+    def __init__(self, *, image_failures=0, depth_failures=0):
         source = np.full((18, 32, 3), 127, dtype=np.uint8)
         depth = np.full((18, 32), 180, dtype=np.uint8)
         self.source_bytes = cv2.imencode(".png", source)[1].tobytes()
         self.depth_bytes = cv2.imencode(".png", depth)[1].tobytes()
         self.image_prompts = []
         self.depth_filenames = []
+        self.image_failures_remaining = image_failures
+        self.depth_failures_remaining = depth_failures
+        self.events = []
 
     def generate_image(self, prompt):
         self.image_prompts.append(prompt)
+        self.events.append(("image", prompt))
+        if self.image_failures_remaining:
+            self.image_failures_remaining -= 1
+            raise APIContractError("temporary image API failure")
         return self.source_bytes
 
     def estimate_depth(self, image_bytes, filename):
         self.depth_filenames.append(filename)
+        self.events.append(("depth", filename))
+        if self.depth_failures_remaining:
+            self.depth_failures_remaining -= 1
+            raise APIContractError("temporary depth API failure")
         self.asserted_source_is_png = image_bytes.startswith(b"\x89PNG\r\n\x1a\n")
         return self.depth_bytes
 
@@ -933,6 +945,103 @@ class GemmaTests(unittest.TestCase):
         self.assertNotIn("CHAR_1", prompt)
         self.assertNotIn("SET_1", prompt)
         self.assertNotIn("spoken line", prompt)
+
+    def test_scene_assets_run_in_phases_retry_and_resume_from_saved_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = make_project(Path(directory))
+            prompts = [
+                {
+                    "scene_id": f"S00{index}",
+                    "chapter_index": 1,
+                    "source_scene_ids": [f"S00{index}"],
+                    "source_chapter_indices": [1],
+                    "text": f"Scene {index}",
+                    "final_image_prompt": f"Detailed image prompt {index}",
+                    "start_time_ms": (index - 1) * 1000,
+                    "end_time_ms": index * 1000,
+                    "duration_ms": 1000,
+                }
+                for index in range(1, 3)
+            ]
+            client = FakeSceneAssetClient(image_failures=1, depth_failures=4)
+
+            def fake_encode_mp4(frames, output_path, width, height, fps):
+                client.events.append(("render", Path(output_path).parent.parent.name))
+                Path(output_path).write_bytes(b"mock mp4")
+                return 1
+
+            with patch.object(project, "compile_prompts", return_value=prompts), patch(
+                "explainer_video.gemma_project.animation_frames",
+                return_value=[np.zeros((18, 32, 3), dtype=np.uint8)],
+            ), patch(
+                "explainer_video.gemma_project.encode_mp4",
+                side_effect=fake_encode_mp4,
+            ), patch("explainer_video.gemma_project.time.sleep"), self.assertLogs(
+                "explainer_video.gemma_project", level="INFO"
+            ) as captured_logs:
+                with self.assertRaisesRegex(
+                    RuntimeError, "Depth estimation .* failed after 4 attempts"
+                ):
+                    project.generate_scene_assets(client)
+
+                self.assertEqual(
+                    [event[0] for event in client.events],
+                    ["image", "image", "image", "depth", "depth", "depth", "depth"],
+                )
+                for prompt in prompts:
+                    asset_id = f"C01_{prompt['scene_id']}"
+                    self.assertTrue(
+                        (
+                            project.path
+                            / "08_scene_assets"
+                            / asset_id
+                            / "source.png"
+                        ).is_file()
+                    )
+
+                client.depth_failures_remaining = 0
+                assets = project.generate_scene_assets(client)
+                event_count = len(client.events)
+                first_source = (
+                    project.path
+                    / "08_scene_assets"
+                    / "C01_S001"
+                    / "source.png"
+                )
+                first_source.write_bytes(b"invalid image data")
+                project.generate_scene_assets(client)
+
+            self.assertEqual(len(assets), 2)
+            self.assertEqual(
+                [event[0] for event in client.events],
+                [
+                    "image",
+                    "image",
+                    "image",
+                    "depth",
+                    "depth",
+                    "depth",
+                    "depth",
+                    "depth",
+                    "depth",
+                    "render",
+                    "render",
+                    "image",
+                    "depth",
+                    "render",
+                ],
+            )
+            self.assertEqual(
+                [event[0] for event in client.events[event_count:]],
+                ["image", "depth", "render"],
+            )
+            self.assertEqual(len(client.image_prompts), 4)
+            self.assertTrue(
+                any("Image confirmed and saved" in line for line in captured_logs.output)
+            )
+            self.assertTrue(
+                any("Retrying in" in line for line in captured_logs.output)
+            )
 
     def test_full_workflow_persists_history_and_artifacts(self):
         with tempfile.TemporaryDirectory() as directory:
