@@ -3,6 +3,7 @@ import json
 import tempfile
 import time
 import unittest
+import wave
 from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
@@ -230,6 +231,23 @@ def sample_scene_payload(narration: str):
     }
 
 
+def srt_timestamp(milliseconds: int) -> str:
+    hours, remainder = divmod(milliseconds, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    seconds, milliseconds = divmod(remainder, 1000)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{milliseconds:03d}"
+
+
+def fake_wav_bytes(duration_ms: int) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(1000)
+        wav_file.writeframes(b"\0\0" * duration_ms)
+    return buffer.getvalue()
+
+
 class FakeGemmaClient:
     def __init__(self, replies):
         self.replies = list(replies)
@@ -264,13 +282,15 @@ class FakeTTSClient:
     def __init__(self):
         self.submitted_path = None
         self.resumed_job_id = None
+        self.script_text = ""
 
     def submit_file(self, script_path, *, on_job_created=None, on_status=None):
         self.submitted_path = script_path
+        self.script_text = script_path.read_text(encoding="utf-8")
         submission = TTSJobSubmission(
             job_id="tts-job-123",
             status="queued",
-            word_count=count_words(script_path.read_text(encoding="utf-8")),
+            word_count=count_words(self.script_text),
             estimated_wait_seconds=0.0,
         )
         if on_status:
@@ -294,10 +314,19 @@ class FakeTTSClient:
         self.resumed_job_id = job_id
         if on_status:
             on_status({"job_id": job_id, "status": "completed"})
+        cues = []
+        for index, word in enumerate(self.script_text.split()):
+            start_ms = index * 450
+            end_ms = start_ms + 400
+            cues.append(
+                f"{index + 1}\n"
+                f"{srt_timestamp(start_ms)} --> {srt_timestamp(end_ms)}\n"
+                f"{word}"
+            )
         return TTSJobResult(
             job_id=job_id,
-            wav_bytes=b"RIFF\x04\x00\x00\x00WAVE",
-            srt_text="1\n00:00:00,000 --> 00:00:00,300\nHello\n",
+            wav_bytes=fake_wav_bytes(len(self.script_text.split()) * 450),
+            srt_text="\n\n".join(cues) + "\n",
             chunks=1,
             word_count=word_count,
             estimated_wait_seconds=estimated_wait_seconds,
@@ -790,6 +819,40 @@ class GemmaTests(unittest.TestCase):
                 bible=sample_bible(),
                 chapter_num=1,
             )
+        invalid = json.loads(json.dumps(scene_payload))
+        invalid["scenes"][0]["text"] = invalid["scenes"][0]["text"].rstrip()
+        with self.assertRaisesRegex(GemmaValidationError, "exactly cover"):
+            validate_scenes(
+                invalid,
+                narration=narration,
+                bible=sample_bible(),
+                chapter_num=1,
+            )
+
+    def test_scene_validation_allows_semantic_splits_and_unseen_characters(self):
+        narration = "Maya reflects quietly."
+        scene = {
+            "text": narration,
+            "setting_id": None,
+            "characters": [],
+            "state_override": "",
+            "visual_description": (
+                "Wide shot of an empty rooftop under soft evening light, "
+                "with the quiet composition emphasizing reflection and stillness "
+                "across the open space, with gentle shadows and a calm horizon."
+            ),
+        }
+        payload = {"scenes": [scene]}
+        validate_scenes(
+            payload,
+            narration=narration,
+            bible=sample_bible(),
+            chapter_num=1,
+        )
+        scene["scene_id"] = "S001"
+        compiled = compile_image_prompts(sample_bible(), [scene])[0]
+        self.assertNotIn("Setting:", compiled["final_image_prompt"])
+        self.assertNotIn("Maya:", compiled["final_image_prompt"])
 
     def test_scene_copy_fallback_preserves_original_words(self):
         narration = sample_narration().split("\n\n")[0]
@@ -805,10 +868,8 @@ class GemmaTests(unittest.TestCase):
             chapter_num=1,
         )
         self.assertEqual(
-            " ".join(
-                " ".join(scene["text"].split()) for scene in restored["scenes"]
-            ),
-            " ".join(narration.split()),
+            "".join(scene["text"] for scene in restored["scenes"]),
+            narration,
         )
 
     def test_image_prompt_compiler_never_includes_narration(self):
@@ -838,8 +899,12 @@ class GemmaTests(unittest.TestCase):
                 sample_narration(),
                 sample_split(),
             ]
-            for chapter_index in range(3):
-                chapter_narration = sample_narration().split("\n\n")[chapter_index]
+            _, chapter_narrations = validate_chapter_split(
+                sample_split(),
+                script=sample_narration(),
+                chapter_count=3,
+            )
+            for chapter_narration in chapter_narrations:
                 replies.append(sample_scene_payload(chapter_narration))
             fake = FakeGemmaClient(replies)
             project.generate_story(fake)
@@ -849,7 +914,18 @@ class GemmaTests(unittest.TestCase):
             fake_tts = FakeTTSClient()
             project.split_narration(fake, tts_client=fake_tts)
             project.generate_all_scene_chapters(fake)
+            self.assertEqual(project.status()["next_stage"], "collect-tts")
+            with self.assertRaisesRegex(ValueError, "Collect the completed TTS"):
+                project.compile_prompts()
+            project.collect_tts(fake_tts)
+            self.assertEqual(project.status()["next_stage"], "compile-prompts")
             prompts = project.compile_prompts()
+            self.assertTrue(
+                all(
+                    prompt["end_time_ms"] > prompt["start_time_ms"]
+                    for prompt in prompts
+                )
+            )
             scene_assets_client = FakeSceneAssetClient()
 
             def fake_encode_mp4(frames, output_path, width, height, fps):
@@ -890,8 +966,9 @@ class GemmaTests(unittest.TestCase):
             self.assertEqual(fake.calls[5]["schema_name"], None)
             self.assertEqual(
                 loaded.status()["next_stage"],
-                "collect-tts",
+                "complete",
             )
+            self.assertTrue(loaded.status()["scene_timing_ready"])
             self.assertEqual(loaded.status()["scene_assets_complete"], 6)
 
     def test_scene_retry_failure_does_not_save_unvalidated_artifact(self):

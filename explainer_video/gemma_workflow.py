@@ -115,7 +115,7 @@ SCENES_SHAPE: dict[str, Any] = {
                 ],
                 "properties": {
                     "text": {"type": "string"},
-                    "setting_id": {"type": "string"},
+                    "setting_id": {"type": ["string", "null"]},
                     "characters": {"type": "array", "items": {"type": "string"}},
                     "state_override": {"type": "string"},
                     "visual_description": {"type": "string"},
@@ -367,12 +367,8 @@ def validate_scenes(
     if not scenes:
         raise GemmaValidationError(f"Chapter {chapter_num} must have scenes.")
     text_parts: list[str] = []
-    character_lookup = {
-        character["id"]: [character["name"], *character["aliases"]]
-        for character in bible["characters"]
-    }
     setting_ids = {setting["id"] for setting in bible["settings"]}
-    character_ids = set(character_lookup)
+    character_ids = {character["id"] for character in bible["characters"]}
     for index, scene in enumerate(scenes, start=1):
         context = f"chapter {chapter_num} scene {index}"
         if not isinstance(scene, dict):
@@ -388,18 +384,16 @@ def validate_scenes(
             },
             context,
         )
-        narration_text = _required_text(scene, "text", context)
+        narration_text = scene.get("text")
+        if not isinstance(narration_text, str) or not narration_text.strip():
+            raise GemmaValidationError(
+                f"{context} field 'text' must be non-empty text."
+            )
         text_parts.append(narration_text)
-        scene_words = count_words(narration_text)
-        if scene_words > 30:
-            raise GemmaValidationError(f"{context} text exceeds 30 words.")
-        if scene_words < 10 and not _is_short_sentence(narration_text):
-            if index != len(scenes):
-                raise GemmaValidationError(
-                    f"{context} is under 10 words and is not a standalone short sentence."
-                )
-        setting_id = _required_text(scene, "setting_id", context)
-        if setting_id not in setting_ids:
+        setting_id = scene.get("setting_id")
+        if setting_id is not None and (
+            not isinstance(setting_id, str) or setting_id not in setting_ids
+        ):
             raise GemmaValidationError(
                 f"{context} refers to unknown setting ID {setting_id!r}."
             )
@@ -416,13 +410,6 @@ def validate_scenes(
                 f"{context} refers to unknown character ID(s): "
                 + ", ".join(sorted(unknown))
             )
-        for character_id, names in character_lookup.items():
-            if any(_contains_name(narration_text, name) for name in names):
-                if character_id not in visible:
-                    raise GemmaValidationError(
-                        f"{context} mentions {names[0]!r}, but {character_id} is "
-                        "missing from characters."
-                    )
         override = scene.get("state_override")
         if not isinstance(override, str):
             raise GemmaValidationError(
@@ -441,8 +428,8 @@ def validate_scenes(
                 f"{context} visual_description must contain 1-3 sentences."
             )
 
-    combined = " ".join(text_parts)
-    if _normalize_words(combined) != _normalize_words(narration):
+    combined = "".join(text_parts)
+    if combined != narration:
         raise GemmaValidationError(
             f"Chapter {chapter_num} scene text does not exactly cover its narration "
             "in order."
@@ -502,10 +489,19 @@ def compile_image_prompts(
         if scene_id in seen:
             raise GemmaValidationError(f"Duplicate scene ID: {scene_id}.")
         seen.add(scene_id)
-        prompt_parts = [
-            bible["art_style"].strip().rstrip("."),
-            f"Setting: {settings[scene['setting_id']].rstrip('.')}",
+        prompt_parts = [bible["art_style"].strip().rstrip(".")]
+        setting_ids = scene.get("setting_ids")
+        if setting_ids is None:
+            setting_ids = (
+                [scene["setting_id"]]
+                if scene["setting_id"] is not None
+                else []
+            )
+        setting_descriptions = [
+            settings[identifier].rstrip(".") for identifier in setting_ids
         ]
+        if setting_descriptions:
+            prompt_parts.append("Setting: " + "; ".join(setting_descriptions))
         visible = [
             characters[identifier] for identifier in scene["characters"]
         ]
@@ -627,27 +623,6 @@ def _first_word_offset(text: str) -> int:
     if match is None:
         raise GemmaValidationError("Source text contains no words.")
     return match.start()
-
-
-def _normalize_words(text: str) -> str:
-    return " ".join(text.split())
-
-
-def _is_short_sentence(text: str) -> bool:
-    stripped = text.strip()
-    return bool(re.search(r"[.!?][\"')\]]?$", stripped)) and len(
-        re.split(r"(?<=[.!?])\s+", stripped)
-    ) == 1
-
-
-def _contains_name(text: str, name: str) -> bool:
-    if not name.strip():
-        return False
-    return re.search(
-        rf"(?<!\w){re.escape(name.strip())}(?!\w)",
-        text,
-        flags=re.IGNORECASE,
-    ) is not None
 
 
 def _add_unique_alias(registry: dict[str, str], value: str, identifier: str) -> None:

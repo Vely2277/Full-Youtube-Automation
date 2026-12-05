@@ -60,6 +60,10 @@ from explainer_video.renderer import (
     read_color_image,
     read_depth_map,
 )
+from explainer_video.scene_timing import (
+    align_and_merge_scenes,
+    wav_duration_ms,
+)
 from explainer_video.tts import TTSClient, TTSJobResult, TTSJobSubmission
 from explainer_video.video import encode_mp4
 
@@ -528,7 +532,9 @@ class GemmaProject:
         scene_chapters = self._load_scene_chapters(
             plan, bible, narration_chapters, require_all=True
         )
-        manifest = self._build_scene_manifest(scene_chapters)
+        manifest = self._time_scene_manifest(
+            self._build_scene_manifest(scene_chapters)
+        )
         compiled = compile_image_prompts(bible, manifest)
         _atomic_write_json(self.path / "07_image_prompts.json", compiled)
         return compiled
@@ -550,8 +556,21 @@ class GemmaProject:
             source_path = scene_dir / "source.png"
             depth_path = scene_dir / "depth.png"
             video_path = scene_dir / "reveal.mp4"
+            manifest_path = scene_dir / "scene_manifest.json"
+            asset_manifest = _scene_asset_manifest(scene)
             if scene_dir.exists():
-                if all(path.is_file() for path in (source_path, depth_path, video_path)):
+                if (
+                    all(
+                        path.is_file()
+                        for path in (
+                            source_path,
+                            depth_path,
+                            video_path,
+                            manifest_path,
+                        )
+                    )
+                    and _read_json_object(manifest_path) == asset_manifest
+                ):
                     completed.append(
                         {
                             "scene_id": scene["scene_id"],
@@ -563,7 +582,9 @@ class GemmaProject:
                     )
                     continue
                 raise FileExistsError(
-                    f"Scene asset folder is incomplete and will not be overwritten: "
+                    "Scene asset folder is incomplete or does not match the "
+                    "current prompt and timing; it will not be reused or "
+                    f"overwritten: "
                     f"{scene_dir}"
                 )
 
@@ -619,6 +640,10 @@ class GemmaProject:
                     settings.width,
                     settings.height,
                     settings.fps,
+                )
+                _atomic_write_json(
+                    temporary_dir / "scene_manifest.json",
+                    asset_manifest,
                 )
                 os.replace(temporary_dir, scene_dir)
 
@@ -738,7 +763,7 @@ class GemmaProject:
         client: GemmaClient,
         *,
         tts_client: TTSClient | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, Any]] | None:
         if not (self.path / "01_story.md").is_file():
             self.generate_story(client)
         if not (self.path / "02_bible.json").is_file():
@@ -750,6 +775,8 @@ class GemmaProject:
         if not (self.path / "04_chapter_split.json").is_file():
             self.split_narration(client, tts_client=tts_client)
         self.generate_all_scene_chapters(client)
+        if not self._tts_audio_ready():
+            return None
         return self.compile_prompts()
 
     def status(self) -> dict[str, Any]:
@@ -760,31 +787,60 @@ class GemmaProject:
         split_ready = (self.path / "04_chapter_split.json").is_file()
         plan_count = 0
         scene_count = 0
+        bible: dict[str, Any] | None = None
+        scene_manifest: list[dict[str, Any]] = []
         if chapters_ready:
             plan_count = len(self._load_chapter_plan()["chapters"])
         if chapters_ready and bible_ready and split_ready:
-            scene_count = len(
-                self._build_scene_manifest(
-                    self._load_scene_chapters(
-                        self._load_chapter_plan(),
-                        self._load_bible(),
-                        self._load_narration_chapters(self._load_chapter_plan()),
-                    )
+            plan = self._load_chapter_plan()
+            bible = self._load_bible()
+            scene_manifest = self._build_scene_manifest(
+                self._load_scene_chapters(
+                    plan,
+                    bible,
+                    self._load_narration_chapters(plan),
                 )
             )
+            scene_count = len(scene_manifest)
         scene_chapters = len(list((self.path / "06_scenes").glob("C[0-9][0-9].json")))
         assets_root = self.path / "08_scene_assets"
-        asset_directories = [
-            path for path in assets_root.iterdir() if path.is_dir()
-        ] if assets_root.is_dir() else []
-        assets_complete = sum(
-            all((path / name).is_file() for name in ("source.png", "depth.png", "reveal.mp4"))
-            for path in asset_directories
-        )
         job_path = self.path / "05_tts_job.json"
         tts_job = _read_json_object(job_path) if job_path.is_file() else {}
         tts_ready = self._tts_audio_ready()
-        prompts_ready = (self.path / "07_image_prompts.json").is_file()
+        timed_manifest: list[dict[str, Any]] | None = None
+        if tts_ready and scene_manifest and scene_chapters == plan_count:
+            timed_manifest = self._time_scene_manifest(scene_manifest)
+            scene_count = len(timed_manifest)
+        expected_prompts = (
+            compile_image_prompts(bible, timed_manifest)
+            if bible is not None and timed_manifest is not None
+            else []
+        )
+        prompts_ready = self._timed_prompts_ready(expected_prompts)
+        expected_asset_ids = {
+            f"C{scene['chapter_index']:02d}_{scene['scene_id']}": (
+                _scene_asset_manifest(scene)
+            )
+            for scene in expected_prompts
+        }
+        assets_complete = 0
+        if assets_root.is_dir():
+            for asset_id, expected_asset in expected_asset_ids.items():
+                scene_dir = assets_root / asset_id
+                manifest_path = scene_dir / "scene_manifest.json"
+                if (
+                    all(
+                        (scene_dir / name).is_file()
+                        for name in (
+                            "source.png",
+                            "depth.png",
+                            "reveal.mp4",
+                            "scene_manifest.json",
+                        )
+                    )
+                    and _read_json_object(manifest_path) == expected_asset
+                ):
+                    assets_complete += 1
         if not story_ready:
             next_stage = "generate-story"
         elif not bible_ready:
@@ -797,12 +853,12 @@ class GemmaProject:
             next_stage = "split-narration"
         elif scene_chapters < plan_count:
             next_stage = "generate-scenes"
+        elif not tts_ready:
+            next_stage = "collect-tts" if tts_job.get("job_id") else "start-tts"
         elif not prompts_ready:
             next_stage = "compile-prompts"
         elif assets_complete < scene_count:
             next_stage = "generate-scene-assets"
-        elif not tts_ready:
-            next_stage = "collect-tts" if tts_job.get("job_id") else "start-tts"
         else:
             next_stage = "complete"
         return {
@@ -821,6 +877,7 @@ class GemmaProject:
             "chapters_total": plan_count,
             "scene_chapters_complete": scene_chapters,
             "scenes_total": scene_count,
+            "scene_timing_ready": timed_manifest is not None,
             "tts_job_status": tts_job.get("status"),
             "tts_audio_ready": tts_ready,
             "image_prompts_ready": prompts_ready,
@@ -1200,6 +1257,47 @@ class GemmaProject:
             raise ValueError("Saved TTS artifact paths must stay inside the project.")
         return (self.path / wav_path).is_file() and (self.path / srt_path).is_file()
 
+    def _time_scene_manifest(
+        self, scenes: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        if not self._tts_audio_ready():
+            raise ValueError(
+                "Collect the completed TTS WAV and word-level SRT before "
+                "compiling scene timings."
+            )
+        job = _read_json_object(self.path / "05_tts_job.json")
+        srt_path = self._tts_artifact_path(job, "srt_path")
+        wav_path = self._tts_artifact_path(job, "wav_path")
+        srt_text = (self.path / srt_path).read_text(encoding="utf-8-sig")
+        return align_and_merge_scenes(
+            self._load_narration(),
+            srt_text,
+            scenes,
+            audio_duration_ms=wav_duration_ms(str(self.path / wav_path)),
+        )
+
+    def _tts_artifact_path(self, job: dict[str, Any], key: str) -> Path:
+        relative = job.get(key)
+        if not isinstance(relative, str):
+            raise ValueError(f"Completed TTS job is missing its {key}.")
+        path = Path(relative)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError(
+                f"Saved TTS {key} must stay inside the project."
+            )
+        return path
+
+    def _timed_prompts_ready(
+        self, expected_prompts: list[dict[str, Any]]
+    ) -> bool:
+        path = self.path / "07_image_prompts.json"
+        if not expected_prompts or not path.is_file():
+            return False
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(saved, list) or len(saved) != len(expected_prompts):
+            return False
+        return saved == expected_prompts
+
     def _validate_saved_artifacts(self) -> None:
         story_path = self.path / "01_story.md"
         bible_path = self.path / "02_bible.json"
@@ -1321,6 +1419,21 @@ def _read_json_object(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"Project file must contain a JSON object: {path}")
     return value
+
+
+def _scene_asset_manifest(scene: dict[str, Any]) -> dict[str, Any]:
+    fields = (
+        "scene_id",
+        "chapter_index",
+        "source_scene_ids",
+        "source_chapter_indices",
+        "text",
+        "final_image_prompt",
+        "start_time_ms",
+        "end_time_ms",
+        "duration_ms",
+    )
+    return {field: scene.get(field) for field in fields}
 
 
 def _atomic_write_json(path: Path, value: Any) -> None:

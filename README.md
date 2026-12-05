@@ -63,6 +63,7 @@ python run_gemma.py plan-chapters --project rooftop-garden
 python run_gemma.py generate-narration --project rooftop-garden
 python run_gemma.py split-narration --project rooftop-garden
 python run_gemma.py all-scenes --project rooftop-garden
+python run_gemma.py collect-tts --project rooftop-garden
 python run_gemma.py compile-prompts --project rooftop-garden
 python run_gemma.py generate-scene-assets --project rooftop-garden
 python run_gemma.py status --project rooftop-garden
@@ -70,13 +71,12 @@ python run_gemma.py status --project rooftop-garden
 
 `split-narration` submits the complete narration to TTS first, then asks Gemma for
 exact chapter anchors while TTS runs. Pass `--skip-tts` to defer submission.
-`run-all` runs the Gemma stages through prompt compilation; scene image/depth
+`run-all` can generate scene drafts while TTS runs, but timed prompt compilation
+waits until the completed WAV and SRT have been collected. Scene image/depth
 generation is a separate, resumable command because it makes one image and one
-depth API request per scene. TTS collection is also separate:
-
-```powershell
-python run_gemma.py collect-tts --project rooftop-garden
-```
+depth API request per final scene. Run `collect-tts` after the TTS job finishes and
+before `compile-prompts`; `run-all` reports that same next step when the SRT is
+still pending.
 
 The workflow writes optional notes to `00_research.txt`, `00_brief.json`, `01_story.md`,
 `02_bible.json`, `03_chapters.json`, `03_chapter_stories/`,
@@ -94,21 +94,33 @@ not a continuation.
 
 Chapter plans use exact story openings to slice the source story without loss.
 Narration is written as one complete script, then split using exact openings. Each
-chapter's scenes must copy its narration in order, use Bible IDs, and pass Python
-validation before being saved. For scene copy failures after retries, Python
-preserves the scene cut proportions but restores source narration text. Python
-compiles image prompts from the locked art style, setting and character
-descriptions, temporary state, and visual direction; narration is never included
-in the image prompt.
+chapter's scenes must reproduce its narration exactly in order, use valid Bible
+IDs, and pass Python validation before being saved. For scene copy failures after
+retries, Python preserves the scene cut proportions but restores source narration
+text.
+
+After TTS collection, `compile-prompts` compares every narration word in order
+against the word-level SRT, maps scene passages to cue timestamps, and merges any
+scene range shorter than three seconds into an adjacent scene. The merged scene
+keeps the combined narration and visual guidance. `07_image_prompts.json` includes
+each final scene's `start_time_ms`, `end_time_ms`, and `duration_ms` (plus seconds
+fields) alongside its compiled image prompt. The editor can use these saved ranges
+without matching SRT cues again. A mismatch or non-word-level SRT fails explicitly.
+Python compiles image prompts from the locked art style, setting and character
+descriptions, temporary state, and scene-specific visual direction; narration is
+never included in the image prompt.
 
 `generate-scene-assets` sends each compiled prompt individually to the configured
 image API, normalizes the source PNG, requests its depth map, then uses the local
 renderer to save a reveal MP4 beside the source and depth PNG under
 `08_scene_assets/Cxx_Sxxx/`. Completed scenes are skipped on reruns; failed work
 for an individual scene is staged and discarded, so earlier completed scenes are
-preserved. The current image API accepts prompts only; it does not pass character
-or setting reference images. Audio mood/SFX cue generation is defined in the
-prompt suite but is not part of this active workflow.
+preserved. Each asset folder records its source scenes, prompt, and timing; reruns
+reuse assets only when that manifest still matches, preventing pre-merge or
+out-of-date renders from being mistaken for the current scene. The current image
+API accepts prompts only; it does not pass character or setting reference images.
+Audio mood/SFX cue generation is defined in the prompt suite but is not part of
+this active workflow.
 
 Use the saved project chat or inspect progress with:
 
@@ -120,8 +132,8 @@ python run_gemma.py status --project rooftop-garden
 Type `/exit` to leave chat. The TTS service uses its configured default voice;
 `TTS_API_BASE_URL` is the base URL without `/generate-file`. The job is persisted
 and polled only when `collect-tts` is run. Completed WAV and SRT files are
-validated before being saved. This workflow does not align subtitle cues to scene
-IDs or assemble a multi-scene final video.
+validated before being saved. Scene timing is included in the prompt manifest;
+assembling the final multi-scene video remains a separate editor step.
 
 ## API contract
 

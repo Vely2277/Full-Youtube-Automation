@@ -64,11 +64,11 @@ def _parser() -> argparse.ArgumentParser:
         "split-narration": "Submit full-script TTS, then split narration by exact anchors.",
         "generate-scenes": "Generate the next chapter's exact-text visual scenes.",
         "all-scenes": "Generate every remaining chapter's scenes in order.",
-        "compile-prompts": "Compile scene image prompts using the locked Bible.",
+        "compile-prompts": "Align scenes to the completed TTS SRT and compile image prompts.",
         "generate-scene-assets": "Generate, depth-check, and render each scene prompt.",
         "start-tts": "Submit the full narration file to TTS without waiting.",
         "collect-tts": "Resume the saved TTS job and download WAV and SRT.",
-        "run-all": "Run the complete Gemma workflow through image-prompt compilation.",
+        "run-all": "Run story, scenes, and prompt compilation when TTS timing is ready.",
         "chat": "Continue the saved project conversation.",
         "status": "Show saved project progress and the next required stage.",
     }
@@ -194,9 +194,14 @@ def run(args: argparse.Namespace) -> int:
             GemmaClient(settings),
             tts_client=tts_client,
         )
+        if prompts is None:
+            print(
+                "Scene drafts are ready. Collect the completed TTS SRT before "
+                f"compiling the timed image prompts (next stage: "
+                f"{project.status()['next_stage']})."
+            )
+            return 0
         print(f"Gemma workflow complete through {len(prompts)} image prompts.")
-        if tts_client is not None:
-            print("TTS was submitted but not waited on; run collect-tts later.")
         return 0
     raise ValueError(f"Unknown command: {args.command}")
 
