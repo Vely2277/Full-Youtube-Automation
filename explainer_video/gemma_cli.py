@@ -64,7 +64,7 @@ def _parser() -> argparse.ArgumentParser:
         "split-narration": "Submit full-script TTS, then split narration by exact anchors.",
         "generate-scenes": "Generate the next chapter's exact-text visual scenes.",
         "all-scenes": "Generate every remaining chapter's scenes in order.",
-        "compile-prompts": "Align scenes to the completed TTS SRT and compile image prompts.",
+        "compile-prompts": "Generate visuals for timed scenes and compile image prompts.",
         "generate-scene-assets": "Generate, depth-check, and render each scene prompt.",
         "start-tts": "Submit the full narration file to TTS without waiting.",
         "collect-tts": "Resume the saved TTS job and download WAV and SRT.",
@@ -169,11 +169,14 @@ def run(args: argparse.Namespace) -> int:
         print(f"Generated {len(generated)} scene chapter(s).")
         return 0
     if args.command == "compile-prompts":
-        prompts = project.compile_prompts()
+        prompts = project.compile_prompts(GemmaClient(settings))
         print(f"Compiled {len(prompts)} scene image prompts.")
         return 0
     if args.command == "generate-scene-assets":
-        assets = project.generate_scene_assets(ServiceClient(settings))
+        assets = project.generate_scene_assets(
+            ServiceClient(settings),
+            gemma_client=GemmaClient(settings),
+        )
         print(f"Generated or verified {len(assets)} scene asset sets.")
         return 0
     if args.command == "start-tts":

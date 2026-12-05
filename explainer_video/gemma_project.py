@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -11,7 +12,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 
 import cv2
 
@@ -26,13 +27,17 @@ from explainer_video.gemma import (
     parse_json_response,
 )
 from explainer_video.gemma_prompts import (
+    DEFAULT_ASPECT_RATIO,
     GEMMA_EXTRA_BODY,
+    SHOT_TYPES,
     STAGES,
     build_messages,
     format_chapter_stories,
     format_chapters_list,
     format_names,
+    format_previous_image,
     format_previous_scene,
+    format_scene_list,
     format_ids,
     mode_vars,
     normalize_mode,
@@ -42,15 +47,16 @@ from explainer_video.gemma_workflow import (
     BIBLE_SCHEMA,
     CHAPTER_SPLIT_SCHEMA,
     SCENES_SHAPE,
+    VISUALS_SCHEMA,
     compile_image_prompts,
     count_words,
     dynamic_chapter_schema,
-    restore_scene_cut_points,
     validate_bible,
     validate_chapter_plan,
     validate_chapter_split,
     validate_narration_text,
     validate_scenes,
+    validate_visuals,
     validate_story_text,
     word_range,
 )
@@ -75,6 +81,24 @@ MAX_TOTAL_ATTEMPTS = MAX_RETRIES + MAX_OUTPUT_FAILURE_RETRIES + 1
 REQUEST_PROGRESS_INTERVAL_SECONDS = 30.0
 PROJECT_SLUG_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
 logger = logging.getLogger(__name__)
+
+
+class GemmaCompletionClient(Protocol):
+    def complete(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        schema_name: str | None = None,
+        schema: dict[str, Any] | None = None,
+        temperature: float | None = None,
+        extra_body: dict[str, Any] | None = None,
+    ) -> ChatReply: ...
+
+
+class SceneAssetService(Protocol):
+    def generate_image(self, prompt: str) -> bytes: ...
+
+    def estimate_depth(self, image_bytes: bytes, filename: str) -> bytes: ...
 
 
 def _voiceover_length_retry_prompt(
@@ -447,7 +471,6 @@ class GemmaProject:
             ),
         }
         prompt = _stage_user_prompt("scenes", values)
-        last_payload: dict[str, Any] | None = None
         last_error: GemmaValidationError | None = None
         output_retry_used = False
         validation_retries = 0
@@ -457,6 +480,8 @@ class GemmaProject:
             reply = self._send(
                 client,
                 prompt,
+                schema_name="gemma_scene_segmentation",
+                schema=SCENES_SHAPE,
                 temperature=STAGES["scenes"]["temperature"],
                 progress_label=(
                     f"scene chapter {next_index}, attempt "
@@ -468,8 +493,7 @@ class GemmaProject:
                     reply, f"Chapter {next_index} scene JSON"
                 )
                 payload = parse_json_response(reply.content)
-                last_payload = payload
-                validate_scenes(
+                payload = validate_scenes(
                     payload,
                     narration=narration_chapters[next_index - 1],
                     bible=bible,
@@ -495,21 +519,6 @@ class GemmaProject:
                 else:
                     break
 
-        if (
-            last_payload is not None
-            and last_error is not None
-            and "exactly cover its narration" in str(last_error)
-        ):
-            repaired = restore_scene_cut_points(
-                last_payload, narration_chapters[next_index - 1]
-            )
-            validate_scenes(
-                repaired,
-                narration=narration_chapters[next_index - 1],
-                bible=bible,
-                chapter_num=next_index,
-            )
-            return self._save_scene_chapter(next_index, repaired, completed)
         if last_error is None:
             raise GemmaValidationError("Gemma scenes could not be validated.")
         raise GemmaValidationError(
@@ -525,7 +534,9 @@ class GemmaProject:
                 return generated
             generated.append(chapter)
 
-    def compile_prompts(self) -> list[dict[str, Any]]:
+    def compile_prompts(
+        self, client: GemmaCompletionClient | None = None
+    ) -> list[dict[str, Any]]:
         bible = self._load_bible()
         plan = self._load_chapter_plan()
         narration_chapters = self._load_narration_chapters(plan)
@@ -535,17 +546,31 @@ class GemmaProject:
         manifest = self._time_scene_manifest(
             self._build_scene_manifest(scene_chapters)
         )
+        manifest = self._resolve_scene_visuals(
+            manifest,
+            bible=bible,
+            plan=plan,
+            client=client,
+        )
+        if manifest is None:
+            raise ValueError(
+                "Generate and validate the visual descriptions before compiling "
+                "image prompts."
+            )
         compiled = compile_image_prompts(bible, manifest)
         _atomic_write_json(self.path / "07_image_prompts.json", compiled)
         return compiled
 
     def generate_scene_assets(
-        self, client: ServiceClient | None = None
+        self,
+        client: SceneAssetService | None = None,
+        *,
+        gemma_client: GemmaCompletionClient | None = None,
     ) -> list[dict[str, str]]:
         settings = self.settings
         settings.validate()
         service = client or ServiceClient(settings)
-        prompts = self.compile_prompts()
+        prompts = self.compile_prompts(gemma_client)
         assets_root = self.path / "08_scene_assets"
         assets_root.mkdir(exist_ok=True)
         completed: list[dict[str, str]] = []
@@ -777,7 +802,7 @@ class GemmaProject:
         self.generate_all_scene_chapters(client)
         if not self._tts_audio_ready():
             return None
-        return self.compile_prompts()
+        return self.compile_prompts(client)
 
     def status(self) -> dict[str, Any]:
         story_ready = (self.path / "01_story.md").is_file()
@@ -787,12 +812,13 @@ class GemmaProject:
         split_ready = (self.path / "04_chapter_split.json").is_file()
         plan_count = 0
         scene_count = 0
+        plan: dict[str, Any] | None = None
         bible: dict[str, Any] | None = None
         scene_manifest: list[dict[str, Any]] = []
         if chapters_ready:
-            plan_count = len(self._load_chapter_plan()["chapters"])
-        if chapters_ready and bible_ready and split_ready:
             plan = self._load_chapter_plan()
+            plan_count = len(plan["chapters"])
+        if chapters_ready and bible_ready and split_ready:
             bible = self._load_bible()
             scene_manifest = self._build_scene_manifest(
                 self._load_scene_chapters(
@@ -811,9 +837,19 @@ class GemmaProject:
         if tts_ready and scene_manifest and scene_chapters == plan_count:
             timed_manifest = self._time_scene_manifest(scene_manifest)
             scene_count = len(timed_manifest)
+        visualized_manifest = (
+            self._resolve_scene_visuals(
+                timed_manifest,
+                bible=bible,
+                plan=plan,
+                client=None,
+            )
+            if bible is not None and plan is not None and timed_manifest is not None
+            else None
+        )
         expected_prompts = (
-            compile_image_prompts(bible, timed_manifest)
-            if bible is not None and timed_manifest is not None
+            compile_image_prompts(bible, visualized_manifest)
+            if bible is not None and visualized_manifest is not None
             else []
         )
         prompts_ready = self._timed_prompts_ready(expected_prompts)
@@ -878,6 +914,7 @@ class GemmaProject:
             "scene_chapters_complete": scene_chapters,
             "scenes_total": scene_count,
             "scene_timing_ready": timed_manifest is not None,
+            "scene_visuals_ready": visualized_manifest is not None,
             "tts_job_status": tts_job.get("status"),
             "tts_audio_ready": tts_ready,
             "image_prompts_ready": prompts_ready,
@@ -963,7 +1000,7 @@ class GemmaProject:
 
     def _request_json(
         self,
-        client: GemmaClient,
+        client: GemmaCompletionClient,
         initial_prompt: str,
         *,
         stage: str,
@@ -1017,7 +1054,7 @@ class GemmaProject:
 
     def _send(
         self,
-        client: GemmaClient,
+        client: GemmaCompletionClient,
         user_content: str,
         *,
         include_history: bool = False,
@@ -1196,13 +1233,13 @@ class GemmaProject:
             if not path.is_file():
                 continue
             payload = _read_json_object(path)
-            validate_scenes(
+            validated = validate_scenes(
                 payload,
                 narration=narration_chapters[index - 1],
                 bible=bible,
                 chapter_num=index,
             )
-            completed[index] = payload
+            completed[index] = validated
         if sorted(completed) != list(range(1, len(completed) + 1)):
             raise ValueError(
                 "Saved scene chapters are not sequential; restore or review the gap."
@@ -1275,6 +1312,116 @@ class GemmaProject:
             scenes,
             audio_duration_ms=wav_duration_ms(str(self.path / wav_path)),
         )
+
+    def _resolve_scene_visuals(
+        self,
+        scenes: list[dict[str, Any]],
+        *,
+        bible: dict[str, Any],
+        plan: dict[str, Any],
+        client: GemmaCompletionClient | None,
+    ) -> list[dict[str, Any]] | None:
+        if not scenes:
+            return []
+
+        story_chapters = self._load_chapter_stories(plan)
+        chapter_titles = [chapter["title"] for chapter in plan["chapters"]]
+        scene_groups: dict[int, list[dict[str, Any]]] = {}
+        for scene in scenes:
+            scene_groups.setdefault(scene["chapter_index"], []).append(scene)
+
+        cache_path = self.path / "06_visuals.json"
+        cache = _load_scene_visual_cache(cache_path)
+        cached_groups = cache["groups"]
+        visual_by_id: dict[str, str] = {}
+        previous_scene: dict[str, Any] | None = None
+
+        for chapter_index, group_scenes in scene_groups.items():
+            source_chapters = list(
+                dict.fromkeys(
+                    source_index
+                    for scene in group_scenes
+                    for source_index in scene.get(
+                        "source_chapter_indices", [chapter_index]
+                    )
+                )
+            )
+            chapter_story = "\n\n".join(
+                f"CHAPTER {source_index}: {chapter_titles[source_index - 1]}\n"
+                f"{story_chapters[source_index - 1]['story']}"
+                for source_index in source_chapters
+            )
+            chapter_title = " / ".join(
+                chapter_titles[source_index - 1]
+                for source_index in source_chapters
+            )
+            values = {
+                **mode_vars(self.metadata.get("mode", "documentary")),
+                "CHAPTER_INDEX": chapter_index,
+                "CHAPTER_COUNT": len(plan["chapters"]),
+                "CHAPTER_TITLE": chapter_title,
+                "BIBLE_JSON": json.dumps(bible, ensure_ascii=False, indent=2),
+                "PREVIOUS_IMAGE": format_previous_image(previous_scene),
+                "CHAPTER_STORY": chapter_story,
+                "SCENE_LIST": format_scene_list(group_scenes),
+                "SCENE_COUNT": len(group_scenes),
+                "SHOT_TYPES": ", ".join(SHOT_TYPES),
+                "ASPECT_RATIO": DEFAULT_ASPECT_RATIO,
+            }
+            prompt = _stage_user_prompt("visuals", values)
+            prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+            scene_ids = [scene["scene_id"] for scene in group_scenes]
+            cache_key = str(chapter_index)
+            cached_group = cached_groups.get(cache_key)
+            visuals: dict[str, Any] | None = None
+            if cached_group is not None:
+                if not isinstance(cached_group, dict) or set(cached_group) != {
+                    "prompt_sha256",
+                    "visuals",
+                }:
+                    raise ValueError(
+                        f"Saved visual cache for chapter {chapter_index} is malformed."
+                    )
+                if cached_group["prompt_sha256"] == prompt_hash:
+                    visuals = validate_visuals(
+                        {"visuals": cached_group["visuals"]},
+                        expected_scene_ids=scene_ids,
+                    )
+
+            if visuals is None:
+                if client is None:
+                    return None
+                visuals = self._request_json(
+                    client,
+                    prompt,
+                    stage="visuals",
+                    schema_name="gemma_scene_visuals",
+                    schema=VISUALS_SCHEMA,
+                    validator=lambda payload: validate_visuals(
+                        payload,
+                        expected_scene_ids=scene_ids,
+                    ),
+                )
+                cached_groups[cache_key] = {
+                    "prompt_sha256": prompt_hash,
+                    "visuals": visuals["visuals"],
+                }
+                _atomic_write_json(
+                    cache_path,
+                    {"schema_version": 1, "groups": cached_groups},
+                )
+
+            for visual in visuals["visuals"]:
+                visual_by_id[visual["id"]] = visual["visual_description"]
+            previous_scene = {
+                **group_scenes[-1],
+                "visual_description": visual_by_id[group_scenes[-1]["scene_id"]],
+            }
+
+        return [
+            {**scene, "visual_description": visual_by_id[scene["scene_id"]]}
+            for scene in scenes
+        ]
 
     def _tts_artifact_path(self, job: dict[str, Any], key: str) -> Path:
         relative = job.get(key)
@@ -1419,6 +1566,19 @@ def _read_json_object(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"Project file must contain a JSON object: {path}")
     return value
+
+
+def _load_scene_visual_cache(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {"schema_version": 1, "groups": {}}
+    cache = _read_json_object(path)
+    if (
+        set(cache) != {"schema_version", "groups"}
+        or cache.get("schema_version") != 1
+        or not isinstance(cache.get("groups"), dict)
+    ):
+        raise ValueError(f"Invalid scene visual cache format: {path}")
+    return cache
 
 
 def _scene_asset_manifest(scene: dict[str, Any]) -> dict[str, Any]:

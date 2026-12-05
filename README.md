@@ -81,7 +81,7 @@ still pending.
 The workflow writes optional notes to `00_research.txt`, `00_brief.json`, `01_story.md`,
 `02_bible.json`, `03_chapters.json`, `03_chapter_stories/`,
 `04_full_script.txt`, `04_chapter_split.json`, `05_narration/`, `05_tts/`,
-`05_tts_job.json`, `06_scenes/`, `06_scenes_manifest.json`,
+`05_tts_job.json`, `06_scenes/`, `06_scenes_manifest.json`, `06_visuals.json`,
 `07_image_prompts.json`, and `08_scene_assets/`. The brief uses the configured
 words-per-minute rate; story length is targeted at 1.2 times the narration word
 target. Story acceptance is within ±15% of target and narration within ±10%.
@@ -94,21 +94,23 @@ not a continuation.
 
 Chapter plans use exact story openings to slice the source story without loss.
 Narration is written as one complete script, then split using exact openings. Each
-chapter's scenes must reproduce its narration exactly in order, use valid Bible
-IDs, and pass Python validation before being saved. For scene copy failures after
-retries, Python preserves the scene cut proportions but restores source narration
-text.
+chapter's scene text must cover the narration's words exactly once and in order,
+and its metadata must use valid Bible IDs. Python compares normalized words and
+restores the source narration's original punctuation and spacing before saving.
+Visual descriptions are not requested in this first scene-generation step.
 
 After TTS collection, `compile-prompts` compares every narration word in order
 against the word-level SRT, maps scene passages to cue timestamps, and merges any
-scene range shorter than three seconds into an adjacent scene. The merged scene
-keeps the combined narration and visual guidance. `07_image_prompts.json` includes
-each final scene's `start_time_ms`, `end_time_ms`, and `duration_ms` (plus seconds
-fields) alongside its compiled image prompt. The editor can use these saved ranges
-without matching SRT cues again. A mismatch or non-word-level SRT fails explicitly.
-Python compiles image prompts from the locked art style, setting and character
-descriptions, temporary state, and scene-specific visual direction; narration is
-never included in the image prompt.
+scene range shorter than three seconds into an adjacent scene. Gemma then generates
+one visual description for each finalized scene, using its measured duration and
+the previous image for continuity. Python validates the scene IDs and descriptions
+and caches them in `06_visuals.json`, so rerunning prompt compilation does not
+repeat successful visual requests. `07_image_prompts.json` includes each final
+scene's `start_time_ms`, `end_time_ms`, and `duration_ms` (plus seconds fields)
+alongside its compiled image prompt. A narration/SRT mismatch or non-word-level
+SRT fails explicitly. Python compiles image prompts from the locked art style,
+setting and character descriptions, temporary state, and the scene-specific visual
+description; narration is never included in the image prompt.
 
 `generate-scene-assets` sends each compiled prompt individually to the configured
 image API, normalizes the source PNG, requests its depth map, then uses the local

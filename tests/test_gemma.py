@@ -44,6 +44,7 @@ from explainer_video.gemma_workflow import (
     validate_chapter_plan,
     validate_chapter_split,
     validate_scenes,
+    validate_visuals,
     word_range,
     word_spans,
 )
@@ -207,10 +208,6 @@ def sample_scene_payload(narration: str):
         narration[words[0][0] : words[split][0]],
         narration[words[split][0] :],
     ]
-    descriptions = [
-        "Wide shot of Maya tending the rooftop garden, framed against pale evening clouds and a quiet city skyline, with soft light falling across the timber beds and nearby water barrels.",
-        "Medium shot of the rooftop beds in a calm city evening, arranged in a clear foreground and background, with gentle amber light across the plants and nearby rooftops.",
-    ]
     return {
         "scenes": [
             {
@@ -218,15 +215,27 @@ def sample_scene_payload(narration: str):
                 "setting_id": "SET_1",
                 "characters": ["CHAR_1"],
                 "state_override": "",
-                "visual_description": descriptions[0],
             },
             {
                 "text": parts[1],
                 "setting_id": "SET_1",
                 "characters": [],
                 "state_override": "",
-                "visual_description": descriptions[1],
             },
+        ]
+    }
+
+
+def sample_visuals(scene_ids: list[str]):
+    description = (
+        "Wide shot of Maya tending the rooftop garden beneath evening clouds, "
+        "framed with clear foreground beds, a focused subject, and layered city "
+        "rooftops in soft natural light, with detail and depth across the scene."
+    )
+    return {
+        "visuals": [
+            {"id": scene_id, "visual_description": description}
+            for scene_id in scene_ids
         ]
     }
 
@@ -552,6 +561,11 @@ class GemmaTests(unittest.TestCase):
             "CHAPTER_NARRATION": "narration",
             "SETTING_IDS": "SET_1",
             "CHARACTER_IDS": "CHAR_1",
+            "PREVIOUS_IMAGE": "none",
+            "SCENE_LIST": "S001 | 5.0s | setting SET_1 | characters CHAR_1 | state none | narration",
+            "SCENE_COUNT": 1,
+            "SHOT_TYPES": "Wide shot, Medium shot",
+            "ASPECT_RATIO": "16:9",
             "TIMED_SCENES": "S001 | 0.0-1.0s | word",
         }
         for stage in STAGES:
@@ -801,18 +815,22 @@ class GemmaTests(unittest.TestCase):
         self.assertEqual("".join(slices).strip(), script.strip())
         self.assertEqual(len(slices), 3)
 
-    def test_scene_validation_checks_exact_text_and_registry(self):
+    def test_scene_validation_restores_source_punctuation_and_checks_words(self):
         narration = sample_narration().split("\n\n")[0]
         scene_payload = sample_scene_payload(narration)
-        validate_scenes(
+        validated = validate_scenes(
             scene_payload,
             narration=narration,
             bible=sample_bible(),
             chapter_num=1,
         )
+        self.assertEqual(
+            "".join(scene["text"] for scene in validated["scenes"]),
+            narration,
+        )
         invalid = json.loads(json.dumps(scene_payload))
         invalid["scenes"][0]["text"] += " Extra."
-        with self.assertRaisesRegex(GemmaValidationError, "exactly cover"):
+        with self.assertRaisesRegex(GemmaValidationError, "differs at word"):
             validate_scenes(
                 invalid,
                 narration=narration,
@@ -820,13 +838,33 @@ class GemmaTests(unittest.TestCase):
                 chapter_num=1,
             )
         invalid = json.loads(json.dumps(scene_payload))
-        invalid["scenes"][0]["text"] = invalid["scenes"][0]["text"].rstrip()
-        with self.assertRaisesRegex(GemmaValidationError, "exactly cover"):
-            validate_scenes(
-                invalid,
-                narration=narration,
-                bible=sample_bible(),
-                chapter_num=1,
+        invalid["scenes"][0]["text"] = invalid["scenes"][0]["text"].replace(
+            "Maya", "maya"
+        )
+        invalid["scenes"][1]["text"] = (
+            invalid["scenes"][1]["text"].rstrip().rstrip(".")
+        )
+        validated = validate_scenes(
+            invalid,
+            narration=narration,
+            bible=sample_bible(),
+            chapter_num=1,
+        )
+        self.assertEqual(
+            "".join(scene["text"] for scene in validated["scenes"]),
+            narration,
+        )
+
+    def test_visual_validation_requires_exact_order_and_description_shape(self):
+        payload = sample_visuals(["S001", "S002"])
+        self.assertEqual(
+            validate_visuals(payload, expected_scene_ids=["S001", "S002"]),
+            payload,
+        )
+        with self.assertRaisesRegex(GemmaValidationError, "exactly match"):
+            validate_visuals(
+                sample_visuals(["S002", "S001"]),
+                expected_scene_ids=["S001", "S002"],
             )
 
     def test_scene_validation_allows_semantic_splits_and_unseen_characters(self):
@@ -836,11 +874,6 @@ class GemmaTests(unittest.TestCase):
             "setting_id": None,
             "characters": [],
             "state_override": "",
-            "visual_description": (
-                "Wide shot of an empty rooftop under soft evening light, "
-                "with the quiet composition emphasizing reflection and stillness "
-                "across the open space, with gentle shadows and a calm horizon."
-            ),
         }
         payload = {"scenes": [scene]}
         validate_scenes(
@@ -850,6 +883,11 @@ class GemmaTests(unittest.TestCase):
             chapter_num=1,
         )
         scene["scene_id"] = "S001"
+        scene["visual_description"] = (
+            "Wide shot of an empty rooftop under soft evening light, "
+            "with the quiet composition emphasizing reflection and stillness "
+            "across the open space, with gentle shadows and a calm horizon."
+        )
         compiled = compile_image_prompts(sample_bible(), [scene])[0]
         self.assertNotIn("Setting:", compiled["final_image_prompt"])
         self.assertNotIn("Maya:", compiled["final_image_prompt"])
@@ -879,6 +917,10 @@ class GemmaTests(unittest.TestCase):
                 "scene_id": "S001",
                 "chapter_index": 1,
                 "voiceover": "This spoken line must not reach the image model.",
+                "visual_description": (
+                    "Wide shot of Maya tending the rooftop garden beneath evening "
+                    "clouds, with layered city rooftops in soft natural light."
+                ),
             }
         )
         compiled = compile_image_prompts(sample_bible(), [scene])
@@ -919,7 +961,14 @@ class GemmaTests(unittest.TestCase):
                 project.compile_prompts()
             project.collect_tts(fake_tts)
             self.assertEqual(project.status()["next_stage"], "compile-prompts")
-            prompts = project.compile_prompts()
+            visual_client = FakeGemmaClient(
+                [
+                    sample_visuals(["S001", "S002"]),
+                    sample_visuals(["S003", "S004"]),
+                    sample_visuals(["S005", "S006"]),
+                ]
+            )
+            prompts = project.compile_prompts(visual_client)
             self.assertTrue(
                 all(
                     prompt["end_time_ms"] > prompt["start_time_ms"]
@@ -948,6 +997,11 @@ class GemmaTests(unittest.TestCase):
             self.assertEqual(resumed_assets, assets)
             self.assertEqual(len(scene_assets_client.image_prompts), 6)
             self.assertEqual(len(scene_assets_client.depth_filenames), 6)
+            self.assertEqual(len(visual_client.calls), 3)
+            self.assertIn(
+                "Wide shot of Maya tending the rooftop garden",
+                visual_client.calls[1]["messages"][0]["content"],
+            )
             self.assertTrue(scene_assets_client.asserted_source_is_png)
             self.assertTrue((loaded.path / "00_research.txt").is_file())
             self.assertTrue((loaded.path / "00_brief.json").is_file())
@@ -959,16 +1013,21 @@ class GemmaTests(unittest.TestCase):
                 (loaded.path / "08_scene_assets" / "C01_S001" / "reveal.mp4").is_file()
             )
             self.assertTrue((loaded.path / "05_tts_job.json").is_file())
+            self.assertTrue((loaded.path / "06_visuals.json").is_file())
             self.assertEqual(fake_tts.submitted_path, loaded.path / "04_full_script.txt")
             self.assertEqual(fake.calls[1]["messages"][0]["role"], "user")
             self.assertEqual(len(fake.calls[-1]["messages"]), 1)
             self.assertIsNotNone(fake.calls[2]["schema"])
-            self.assertEqual(fake.calls[5]["schema_name"], None)
+            self.assertEqual(
+                fake.calls[5]["schema_name"],
+                "gemma_scene_segmentation",
+            )
             self.assertEqual(
                 loaded.status()["next_stage"],
                 "complete",
             )
             self.assertTrue(loaded.status()["scene_timing_ready"])
+            self.assertTrue(loaded.status()["scene_visuals_ready"])
             self.assertEqual(loaded.status()["scene_assets_complete"], 6)
 
     def test_scene_retry_failure_does_not_save_unvalidated_artifact(self):

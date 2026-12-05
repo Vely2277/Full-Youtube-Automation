@@ -315,27 +315,6 @@ def _merge_scene_pair(
     )
     combined["state_override"] = "; ".join(overrides)
 
-    descriptions = [
-        description.strip().rstrip(".")
-        for description in (
-            earlier["visual_description"],
-            later["visual_description"],
-        )
-        if description.strip()
-    ]
-    if len(descriptions) == 1:
-        combined["visual_description"] = descriptions[0] + "."
-    else:
-        combined["visual_description"] = (
-            "Single still image representing both consecutive narration beats, "
-            "without panels or a sequence. Primary composition: "
-            + descriptions[0]
-            + ". Incorporate the adjacent beat's supported subject or action "
-            "as a secondary visual element where it fits naturally: "
-            + descriptions[1]
-            + "."
-        )
-
     combined["voiceover_end_ms"] = later["voiceover_end_ms"]
     _set_display_range(
         combined,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from typing import Any
 
 from explainer_video.gemma import GemmaValidationError
@@ -111,13 +112,31 @@ SCENES_SHAPE: dict[str, Any] = {
                     "setting_id",
                     "characters",
                     "state_override",
-                    "visual_description",
                 ],
                 "properties": {
                     "text": {"type": "string"},
                     "setting_id": {"type": ["string", "null"]},
                     "characters": {"type": "array", "items": {"type": "string"}},
                     "state_override": {"type": "string"},
+                },
+            },
+        }
+    },
+}
+
+VISUALS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["visuals"],
+    "properties": {
+        "visuals": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "visual_description"],
+                "properties": {
+                    "id": {"type": "string"},
                     "visual_description": {"type": "string"},
                 },
             },
@@ -366,30 +385,74 @@ def validate_scenes(
     scenes = _list(payload, "scenes", f"chapter {chapter_num} scenes")
     if not scenes:
         raise GemmaValidationError(f"Chapter {chapter_num} must have scenes.")
-    text_parts: list[str] = []
     setting_ids = {setting["id"] for setting in bible["settings"]}
     character_ids = {character["id"] for character in bible["characters"]}
+    source_spans = word_spans(narration)
+    if not source_spans:
+        raise GemmaValidationError(
+            f"Chapter {chapter_num} narration contains no words."
+        )
+    cursor = 0
+    validated_scenes = []
     for index, scene in enumerate(scenes, start=1):
         context = f"chapter {chapter_num} scene {index}"
         if not isinstance(scene, dict):
             raise GemmaValidationError(f"{context} must be an object.")
-        _exact_keys(
-            scene,
-            {
-                "text",
-                "setting_id",
-                "characters",
-                "state_override",
-                "visual_description",
-            },
-            context,
-        )
+        expected_keys = {"text", "setting_id", "characters", "state_override"}
+        # Older saved scene files included a visual description in this stage.
+        if set(scene) == expected_keys | {"visual_description"}:
+            scene = {key: value for key, value in scene.items() if key != "visual_description"}
+        _exact_keys(scene, expected_keys, context)
         narration_text = scene.get("text")
         if not isinstance(narration_text, str) or not narration_text.strip():
             raise GemmaValidationError(
                 f"{context} field 'text' must be non-empty text."
             )
-        text_parts.append(narration_text)
+        scene_words = _normalized_word_tokens(narration_text)
+        if not scene_words:
+            raise GemmaValidationError(f"{context} must contain narration words.")
+        end_cursor = cursor + len(scene_words)
+        expected_words = [
+            _normalized_word_tokens(narration[start:end])[0]
+            for start, end in source_spans[cursor:end_cursor]
+        ]
+        if scene_words != expected_words:
+            mismatch = next(
+                (
+                    offset
+                    for offset, (actual, expected) in enumerate(
+                        zip(scene_words, expected_words), start=1
+                    )
+                    if actual != expected
+                ),
+                min(len(scene_words), len(expected_words)) + 1,
+            )
+            expected = (
+                expected_words[mismatch - 1]
+                if mismatch <= len(expected_words)
+                else "<end of narration>"
+            )
+            actual = (
+                scene_words[mismatch - 1]
+                if mismatch <= len(scene_words)
+                else "<end of scene>"
+            )
+            raise GemmaValidationError(
+                f"{context} narration differs at word {cursor + mismatch}: "
+                f"expected {expected!r}, found {actual!r}."
+            )
+        if end_cursor > len(source_spans):
+            raise GemmaValidationError(
+                f"{context} contains more words than remain in the narration."
+            )
+        source_start = 0 if cursor == 0 else source_spans[cursor][0]
+        source_end = (
+            source_spans[end_cursor][0]
+            if end_cursor < len(source_spans)
+            else len(narration)
+        )
+        scene = {**scene, "text": narration[source_start:source_end]}
+        cursor = end_cursor
         setting_id = scene.get("setting_id")
         if setting_id is not None and (
             not isinstance(setting_id, str) or setting_id not in setting_ids
@@ -415,26 +478,62 @@ def validate_scenes(
             raise GemmaValidationError(
                 f"{context} state_override must be a string."
             )
-        visual = _bounded_text(scene, "visual_description", context, 25, 60)
-        if not any(visual.startswith(shot) for shot in _SHOT_TYPES):
+        validated_scenes.append(scene)
+
+    if cursor != len(source_spans):
+        raise GemmaValidationError(
+            f"Chapter {chapter_num} scenes cover {cursor} of "
+            f"{len(source_spans)} narration words."
+        )
+    return {"scenes": validated_scenes}
+
+
+def validate_visuals(
+    payload: dict[str, Any],
+    *,
+    expected_scene_ids: list[str],
+) -> dict[str, Any]:
+    _exact_keys(payload, {"visuals"}, "scene visuals")
+    visuals = _list(payload, "visuals", "scene visuals")
+    actual_scene_ids = []
+    validated_visuals = []
+    for index, visual in enumerate(visuals, start=1):
+        context = f"scene visual {index}"
+        if not isinstance(visual, dict):
+            raise GemmaValidationError(f"{context} must be an object.")
+        _exact_keys(visual, {"id", "visual_description"}, context)
+        identifier = _required_text(visual, "id", context)
+        actual_scene_ids.append(identifier)
+        description = _bounded_text(
+            visual, "visual_description", context, 30, 70
+        )
+        if not any(description.startswith(shot) for shot in _SHOT_TYPES):
             raise GemmaValidationError(
                 f"{context} visual_description must begin with a supported shot type."
             )
         sentence_count = len(
-            [part for part in re.split(r"(?<=[.!?])\s+", visual) if part.strip()]
+            [part for part in re.split(r"(?<=[.!?])\s+", description) if part.strip()]
         )
         if not 1 <= sentence_count <= 3:
             raise GemmaValidationError(
                 f"{context} visual_description must contain 1-3 sentences."
             )
-
-    combined = "".join(text_parts)
-    if combined != narration:
-        raise GemmaValidationError(
-            f"Chapter {chapter_num} scene text does not exactly cover its narration "
-            "in order."
+        validated_visuals.append(
+            {"id": identifier, "visual_description": description}
         )
-    return payload
+    if actual_scene_ids != expected_scene_ids:
+        raise GemmaValidationError(
+            "Visual IDs must exactly match the finalized scene IDs in order."
+        )
+    return {"visuals": validated_visuals}
+
+
+def _normalized_word_tokens(text: str) -> list[str]:
+    normalized = unicodedata.normalize("NFKC", text)
+    return [
+        "".join(character for character in match.group().casefold() if character.isalnum())
+        for match in _WORD_RE.finditer(normalized)
+    ]
 
 
 def restore_scene_cut_points(

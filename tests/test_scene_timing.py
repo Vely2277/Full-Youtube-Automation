@@ -34,10 +34,6 @@ def _scene(scene_id: str, chapter_index: int, text: str, **updates):
         "setting_id": "SET_1",
         "characters": [],
         "state_override": "",
-        "visual_description": (
-            "Wide shot of the narration's subject in a clear, grounded setting "
-            "with purposeful framing and soft light."
-        ),
     }
     scene.update(updates)
     return scene
@@ -78,7 +74,6 @@ class SceneTimingTests(unittest.TestCase):
                 " seven eight",
                 setting_id=None,
                 characters=["CHAR_2"],
-                visual_description="Medium shot of the brief adjacent beat in motion.",
             ),
             _scene("S003", 1, " nine ten eleven twelve."),
         ]
@@ -95,7 +90,7 @@ class SceneTimingTests(unittest.TestCase):
         self.assertEqual(result[0]["characters"], ["CHAR_1", "CHAR_2"])
         self.assertEqual(result[0]["setting_id"], "SET_1")
         self.assertEqual(result[0]["duration_ms"], 8000)
-        self.assertIn("adjacent beat", result[0]["visual_description"])
+        self.assertNotIn("visual_description", result[0])
         self.assertEqual(
             "".join(scene["text"] for scene in result),
             narration,

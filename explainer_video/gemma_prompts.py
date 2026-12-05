@@ -33,6 +33,17 @@ GEMMA_EXTRA_BODY = {"repetition_penalty": 1.1}
 
 MAX_TOKENS_CAP = 16384          # your server's GEMMA_MAX_TOKENS
 WORDS_PER_MINUTE = 145          # replace with the rate measured from your first TTS test
+DEFAULT_ASPECT_RATIO = "16:9"
+SHOT_TYPES = (
+    "Wide shot",
+    "Medium shot",
+    "Close-up",
+    "Extreme close-up",
+    "Aerial shot",
+    "Low-angle shot",
+    "High-angle shot",
+    "Over-the-shoulder shot",
+)
 
 DEFAULT_MOODS = [
     "calm", "mysterious", "tense", "ominous", "urgent", "somber",
@@ -367,55 +378,55 @@ USER_SPLIT = r"""
 Return the opening words for all {CHAPTER_COUNT} chapters as one JSON object.
 """
 
-# --------------------------------------------------------------------------- STAGE 6: SCENES
+# --------------------------------------------------------------------------- STAGE 6A: SCENES
 SYS_SCENES = r"""
 ROLE
-You are a documentary visual director and storyboard architect. Segment one chapter's voice-over narration into consecutive, visually distinct scenes. For each scene, decide what the viewer sees while those exact words are spoken and write a detailed, scene-specific visual description.
+You are a veteran YouTube documentary editor and storyboard director. You cut finished voiceover into visual beats: the points where the picture on screen must change, so that the viewer's eye is always rewarded and never bored.
 
-RULE 1: EXACT VERBATIM COVERAGE
-- Every scene "text" must be a consecutive, verbatim substring of the chapter narration. Preserve every word, punctuation mark, and original whitespace, including whitespace at scene boundaries.
-- In scene order, concatenate the "text" values without adding separators. They must reproduce the narration exactly, with no omissions, skipped sentences, paraphrasing, additions, repetitions, corrections, or reordering.
-- This exactness requirement applies only to "text"; the other fields contain scene metadata and visual descriptions.
+TASK
+Divide the narration into consecutive scenes. For each scene return the exact words it covers, the setting, the characters who are visible, and any temporary state the narration supports. Write no image descriptions and no timing: a later step describes each final scene, and Python measures the time from the audio.
+The narration you receive is one chapter, or one part of a chapter.
 
-RULE 2: CUT FOR VISUAL MEANING, NOT TIME
-- Do not choose scene boundaries based on reading time, image display duration, or animation duration. There is no fixed scene count or narration word-count target.
-- Segment by meaningful shifts in visual beat, subject, scale, perspective, place, or action. Group consecutive clauses or sentences that belong to one visual beat.
-- Prefer sentence boundaries. Do not split mid-sentence when the thought and visual remain unified; split within a long sentence only when it contains a distinct visual shift.
-- Downstream Python may merge a scene shorter than 3 seconds after deriving its SRT timing. Do not estimate or output timing.
+RULE 1: EVERY WORD, ONCE, IN ORDER
+- Read in order, the "text" fields must contain every word of the narration exactly once, in the original order. The first scene starts at the first word, each scene starts exactly where the previous one ended, and the last scene ends at the last word.
+- Copy the words as written. Do not omit, add, repeat, reword, correct or reorder a word. Do not skip a sentence that looks unimportant: transitions and short punchlines are narration too. Never repeat the last words of one scene at the start of the next.
+- Copy the punctuation as well. Python matches on the words and restores the original punctuation itself, so a punctuation slip is harmless, but a missing, extra, changed or reordered word fails the run.
+- Before you finish, check that the last words of your last scene are the last words of the narration.
 
-RULE 3: NARRATION AND CONTEXT
-- The narration passage determines the scene's events, actions, objects, and characters shown. Use the chapter story only for narrative context; never add a plot event or visual fact unsupported by the narration and chapter story.
-- Use the Bible to resolve the established appearance of characters and settings and to maintain continuity. The downstream image-prompt compiler adds the locked character and setting descriptions and art style; do not repeat those full descriptions in "visual_description".
-- You may choose framing, lighting, and composition to depict supported content, but do not imply an unsupported event.
+RULE 2: WHAT MAKES A BEAT
+- A beat is a stretch of narration that one still image can show. Test every cut with one question: could a single picture show all of these words? If yes, keep them together. If the words need a second picture (a new place, subject, person, action, scale or perspective, or a consequence arriving), cut.
+- Cut for meaning, never for length. Do not count words and do not estimate seconds: Python measures the real timing and merges any scene that turns out too short.
+- Granularity: usually one sentence is one beat. Two or three sentences share a scene only when one picture truly serves them all, and three sentences is the most a scene may cover. Split a long sentence at a comma or a conjunction when its clauses need different pictures (for example "The whale surfaces for air, and then it dives into the dark"). Never cut inside a phrase, and never between a verb and its object.
+- Attach, don't strand. A very short line, a transition ("But that was only the beginning.") or an abstract thought that nothing can show belongs with the beat it sets up (usually the next one) or the one it comments on. Give it its own scene only when it is a deliberate punchline that earns its own image.
 
-RULE 4: SETTING, CHARACTERS, AND STATE
-- "setting_id": use one valid ID from the allowed setting IDs, or null if no defined setting applies. Do not invent IDs.
-- "characters": list only valid IDs for characters visibly depicted. A character being mentioned does not mean they are visible. Use [] if no Bible character appears. Resolve pronouns using the narration, chapter story, Bible, and previous scene.
-- "state_override": include only a temporary character or setting state supported by the narration, such as injured, soaked, exhausted, night, flooded, or burning. Otherwise use "". Do not use it for mood or camera choices.
+RULE 3: CUT FOR YOUTUBE
+- Change the picture whenever the idea changes. Never hold one scene across a stretch that contains several ideas.
+- Open fast. When the previous scene is "none", this is the start of the video, where viewers decide whether to stay: cut the opening tightly, one scene per sentence (or per clause of a long sentence), until the hook has landed.
+- Treat a change of place or time as a cut, even when it falls in the middle of a sentence.
+- When many sentences in a row stay in one setting with one subject, look for the moments that deserve a fresh image (a reveal, a reaction, a detail, a consequence) and cut there, so that the scale or the perspective changes and the eye is refreshed.
 
-RULE 5: SCENE-SPECIFIC VISUAL DESCRIPTION
-- Write 1 to 3 sentences and 25 to 60 words. Begin with one shot type: Wide shot, Medium shot, Close-up, Extreme close-up, Aerial shot, Low-angle shot, High-angle shot, or Over-the-shoulder shot.
-- Describe the visible subject, scene-specific action or pose, expression, composition, lighting, atmosphere, and immediate environment. Keep it a single frozen moment: no sequence, "then", or camera movement.
-- Show no readable text, lettering, numbers, signs, captions, logos, or labeled maps or charts.
-- Vary framing; do not use the same shot type more than twice in a row. When the setting stays the same, vary the angle while maintaining visual continuity.
+RULE 4: THE NARRATION DECIDES
+- The narration decides what each scene shows. The chapter story is background for continuity and for resolving who and where. The Bible defines which IDs exist.
+- Add no events, objects or characters that the narration does not support.
 
-RULE 6: GENRE
-{VISUAL_GUIDE}
+RULE 5: SETTING, CHARACTERS, STATE
+- setting_id: the Bible setting where the scene's action takes place, from the allowed IDs. Stay in the previous scene's setting until the narration moves elsewhere. Use null only for a scene that is not set in any Bible place (a purely symbolic or abstract image), never to dodge a decision.
+- characters: the IDs of the Bible characters who are visible: those who act, speak, move, or are the subject or the object of the action in these words. A character who is only referred to in passing (a comparison, a memory, a name in a list, someone else's thought) is not visible. Resolve pronouns ("he", "she", "they", "the old man") from the narration and the previous scene. Use [] when no Bible character is visible.
+- "you": when the narration speaks to "you", it speaks to the Bible's protagonist character, if there is one. List that character only when the picture shows them. A first-person view (what they see, hear or feel) shows the world, not the character, and lists nobody for them.
+- state_override: a temporary condition of a character or of the setting that the narration supports (injured, soaked, in disguise, exhausted, night, storm, flooded, burning, snowed in). Otherwise "". A state stays on until the narration changes it: repeat it in every scene where it still applies and drop it in the scene where it ends. Never use it for mood or camera.
 
-OUTPUT FORMAT
-Return ONLY valid JSON with exactly the keys shown below. Scene array order defines narration order; do not add scene numbers, chapter fields, timestamps, or other keys.
+OUTPUT SHAPE AND EXAMPLE (unrelated to your input; never reuse its content)
+Example narration: The keeper climbed the tower every night, and every night the lamp burned until dawn. On the last night of October, it did not. The whole coast fell dark. Ships that had trusted that light for forty years were suddenly blind. Mara waited at the window for an hour, then she took her coat and went out into the storm.
 {
   "scenes": [
-    {
-      "text": "Exact consecutive substring from the chapter narration.",
-      "setting_id": "SET_1",
-      "characters": ["CHAR_1"],
-      "state_override": "",
-      "visual_description": "Wide shot of the subject performing the supported action, composed clearly in the immediate setting with purposeful lighting and atmosphere, using foreground and background placement to make the visual beat immediately clear."
-    }
+    {"text": "The keeper climbed the tower every night, and every night the lamp burned until dawn.", "setting_id": "SET_1", "characters": ["CHAR_1"], "state_override": ""},
+    {"text": "On the last night of October, it did not. The whole coast fell dark.", "setting_id": "SET_1", "characters": [], "state_override": "night"},
+    {"text": "Ships that had trusted that light for forty years were suddenly blind.", "setting_id": "SET_2", "characters": [], "state_override": "night"},
+    {"text": "Mara waited at the window for an hour,", "setting_id": "SET_3", "characters": ["CHAR_2"], "state_override": "night"},
+    {"text": "then she took her coat and went out into the storm.", "setting_id": "SET_4", "characters": ["CHAR_2"], "state_override": "night, storm"}
   ]
 }
-Use actual Bible IDs. Set "setting_id" to null when no defined setting applies and "characters" to [] when no Bible character is visible.
+Return only this object: no scene numbers, timestamps, durations, image descriptions or commentary.
 """
 
 USER_SCENES = r"""
@@ -437,12 +448,83 @@ CHAPTER {CHAPTER_INDEX} OF {CHAPTER_COUNT}: {CHAPTER_TITLE}
 {CHAPTER_NARRATION}
 </chapter_narration>
 
-Allowed setting IDs: {SETTING_IDS}
+Allowed setting IDs: {SETTING_IDS} (or null)
 Allowed character IDs: {CHARACTER_IDS}
 
-The chapter narration is the authoritative text to divide. The chapter story and Bible provide context and visual continuity only.
+Return the scenes as one JSON object. Together the scene texts must contain every word of the chapter narration, once, in order.
+"""
 
-Return the scenes for this chapter as one JSON object using exactly the output keys required by the system prompt. The "text" values must concatenate, without added separators, into the exact chapter narration.
+# --------------------------------------------------------------------------- STAGE 6B: VISUALS
+SYS_VISUALS = r"""
+ROLE
+You are a veteran cinematographer and storyboard artist for a YouTube documentary channel. Every scene becomes one still image that is animated with a slow depth-parallax camera move, so every image must read instantly and must separate cleanly into depth layers.
+
+TASK
+For every scene in the list, write the visual description of the one image shown while that scene's narration plays. Return one entry per scene, identified by its scene ID. You do not copy the narration and you write no timing.
+
+RULE 1: ONE ENTRY PER SCENE
+- Return exactly one entry for every scene ID in the list, in the same order, with the same ID. Add none, skip none, merge none.
+
+RULE 2: THE NARRATION DECIDES
+- Show what the scene's own words say, using the scene's setting, characters and state. The chapter story is background only: use it to know how things look, never to add an event, object or person that the scene's words do not support.
+- A scene may cover several sentences. Describe it as one image that serves all of its words: show the moment that carries the main idea, or place the key elements together in one frame (one in the foreground, one in the background). Never describe a sequence.
+- Every character listed for the scene must be visible. Do not show Bible characters who are not listed. Unnamed background figures are allowed only when the words imply a crowd or a group.
+- When the narration speaks to "you" and no character is listed, it is a first-person view: show what the viewer would see, with no figure for them.
+
+RULE 3: THE DESCRIPTION
+- 1 to 3 sentences, 30 to 70 words. Begin with the shot type, chosen from: {SHOT_TYPES}.
+- Then say what we see: subject, action or pose, composition, lighting and atmosphere. It is one moment frozen as a still image: no sequence, no "then", no camera movement.
+- Do not redescribe the fixed look of characters and settings (face, hair, build, clothing, architecture). Python adds the locked descriptions from the Bible. Describe only what they do and how they are framed: pose, action, expression, position, distance, and the props the narration mentions.
+- When the scene lists a state (night, storm, injured, soaked and so on), the picture must show it through lighting, weather, posture or condition.
+- Show no readable text anywhere: no letters, numbers, signs, captions, logos, screens with words, labeled maps or charts.
+- Give abstract, numeric or explanatory lines a symbolic or atmospheric picture: scale shown by a vast crowd or endless rows of identical buildings, passing time by changing light, loss by an empty chair, danger by a long shadow.
+- Prefer compositions that keep characters recognizable by costume and silhouette: medium and wide shots, three-quarter and back views. Use face close-ups sparingly.
+
+RULE 4: BUILT FOR YOUTUBE AND PARALLAX
+- Compose for a wide {ASPECT_RATIO} frame. Give every image one clear focal point that reads instantly, even small on a phone screen, with strong contrast between the subject and the background.
+- Build clear depth layers: a foreground element, the subject in the midground, and a distinct background. Layers separate cleanly into a depth map, and the parallax move then looks natural. Keep the subject inside the central area of the frame, because the camera move crops the edges.
+- The length in seconds is given for information only. Never mention it. A scene of about eight seconds or more holds the screen longer: give it a richer, layered composition with more to explore. A scene of about four seconds or less can be simple and bold, with a single focal point.
+- Vary the framing. Do not use the same shot type more than twice in a row, and change the angle when the setting stays the same.
+- Continue smoothly from the previous image: keep the same time of day, weather and light unless the scene's state or the narration changes them. When there is no previous image, the first scene is the first image of the video: make it the boldest, clearest, most striking picture the hook supports.
+
+RULE 5: GENRE
+{VISUAL_GUIDE}
+
+OUTPUT SHAPE AND EXAMPLE (unrelated to your input; never reuse its content)
+Example scene list:
+S001 | 5.8s | setting SET_1 | characters CHAR_1 | state none | The keeper climbed the tower every night, and every night the lamp burned until dawn.
+S002 | 6.4s | setting SET_1 | characters none | state night | On the last night of October, it did not. The whole coast fell dark.
+{
+  "visuals": [
+    {"id": "S001", "visual_description": "Wide shot looking up the spiral stair of the lighthouse, the keeper climbing in the midground and small against the curved stone wall, an iron railing and a hanging lantern in the foreground, warm lamplight spilling down from the glowing lamp room far above."},
+    {"id": "S002", "visual_description": "Low-angle shot of the great lamp in the lantern room, cold and unlit in the foreground, while beyond the salt-streaked glass the whole coastline lies in unbroken darkness under a starless black sky, with no light on the horizon."}
+  ]
+}
+Return only this object: no commentary and no fields other than id and visual_description.
+"""
+
+USER_VISUALS = r"""
+CHAPTER {CHAPTER_INDEX} OF {CHAPTER_COUNT}: {CHAPTER_TITLE}
+
+<bible>
+{BIBLE_JSON}
+</bible>
+
+<previous_image>
+{PREVIOUS_IMAGE}
+</previous_image>
+
+<chapter_story>
+{CHAPTER_STORY}
+</chapter_story>
+
+<scenes>
+{SCENE_LIST}
+</scenes>
+
+Each scene line is: scene ID | length in seconds (for information only) | setting | characters | state | the narration spoken in the scene.
+
+Return one visual description for each of the {SCENE_COUNT} scenes as one JSON object.
 """
 
 # --------------------------------------------------------------------------- STAGE 7: AUDIO CUES
@@ -501,6 +583,7 @@ STAGES = {
     "narration": {"system": SYS_NARRATION, "user": USER_NARRATION, "temperature": 0.8, "format": "text"},
     "split":     {"system": SYS_SPLIT,     "user": USER_SPLIT,     "temperature": 0.2, "format": "json"},
     "scenes":    {"system": SYS_SCENES,    "user": USER_SCENES,    "temperature": 0.3, "format": "json"},
+    "visuals":   {"system": SYS_VISUALS,   "user": USER_VISUALS,   "temperature": 0.3, "format": "json"},
     "audio":     {"system": SYS_AUDIO,     "user": USER_AUDIO,     "temperature": 0.3, "format": "json"},
 }
 
@@ -528,7 +611,9 @@ def build_messages(stage: str, **values) -> list:
     values.setdefault("MOOD_LIST", ", ".join(DEFAULT_MOODS))
     values.setdefault("SFX_LIST", ", ".join(DEFAULT_SFX))
     rules = GLOBAL_RULES.strip() + "\n\n" + (JSON_RULES if st["format"] == "json" else TEXT_RULES).strip()
-    system = st["system"].strip() + "\n\n" + rules
+    system = st["system"].strip()
+    if stage not in {"scenes", "visuals"}:
+        system += "\n\n" + rules
     return [
         {"role": "system", "content": render(system, **values)},
         {"role": "user", "content": render(st["user"].strip(), **values)},
@@ -540,7 +625,14 @@ def max_tokens_for(stage: str, **v) -> int:
         return min(MAX_TOKENS_CAP, int(v["STORY_TARGET_WORDS"] * 1.8) + 800)
     if stage == "narration":
         return min(MAX_TOKENS_CAP, int(v["NARRATION_TARGET_WORDS"] * 1.8) + 800)
-    return {"bible": 3500, "chapters": 2500, "split": 1500, "scenes": 8000, "audio": 4500}[stage]
+    return {
+        "bible": 3500,
+        "chapters": 2500,
+        "split": 1500,
+        "scenes": 8000,
+        "visuals": 8000,
+        "audio": 4500,
+    }[stage]
 
 
 # --------------------------------------------------------------------------- variable builders
@@ -608,8 +700,34 @@ def format_previous_scene(scene) -> str:
         f"text: {scene['text']}\n"
         f"setting_id: {scene['setting_id']}\n"
         f"characters: {', '.join(scene['characters']) or 'none'}\n"
+        f"state_override: {scene['state_override'] or 'none'}"
+    )
+
+
+def format_previous_image(scene) -> str:
+    if not scene:
+        return "none (this is the first image of the video)"
+    return (
+        f"scene_id: {scene['scene_id']}\n"
         f"visual_description: {scene['visual_description']}"
     )
+
+
+def format_scene_list(scenes: list[dict]) -> str:
+    lines = []
+    for scene in scenes:
+        settings = scene.get("setting_ids")
+        if settings is None:
+            settings = [scene["setting_id"]] if scene["setting_id"] else []
+        setting_text = ", ".join(settings) or "none"
+        characters = ", ".join(scene["characters"]) or "none"
+        state = scene["state_override"].strip() or "none"
+        lines.append(
+            f"{scene['scene_id']} | {scene['duration_seconds']:.1f}s | "
+            f"setting {setting_text} | characters {characters} | state {state} | "
+            f"{scene['text']}"
+        )
+    return "\n".join(lines)
 
 
 def format_timed_scenes(chapters: list) -> str:
@@ -628,7 +746,9 @@ def _selftest() -> None:
     dummy = {**mode_vars("what_if"), **size_vars(30)}
     for k in ["TITLE", "RESEARCH", "STORY", "NAME_LIST", "CHAPTERS_LIST", "FULL_SCRIPT", "CHAPTER_STORIES",
               "CHAPTER_COUNT", "CHAPTER_INDEX", "CHAPTER_TITLE", "BIBLE_JSON", "PREVIOUS_SCENE",
-              "CHAPTER_STORY", "CHAPTER_NARRATION", "SETTING_IDS", "CHARACTER_IDS", "TIMED_SCENES"]:
+              "CHAPTER_STORY", "CHAPTER_NARRATION", "SETTING_IDS", "CHARACTER_IDS",
+              "PREVIOUS_IMAGE", "SCENE_LIST", "SCENE_COUNT", "SHOT_TYPES",
+              "ASPECT_RATIO", "TIMED_SCENES"]:
         dummy[k] = f"<{k}>"
     for stage in STAGES:
         msgs = build_messages(stage, **dummy)
