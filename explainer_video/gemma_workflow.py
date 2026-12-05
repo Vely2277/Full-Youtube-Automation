@@ -505,7 +505,7 @@ def validate_visuals(
         identifier = _required_text(visual, "id", context)
         actual_scene_ids.append(identifier)
         description = _bounded_text(
-            visual, "visual_description", context, 30, 70
+            visual, "visual_description", context, 60, 100
         )
         if not any(description.startswith(shot) for shot in _SHOT_TYPES):
             raise GemmaValidationError(
@@ -514,9 +514,9 @@ def validate_visuals(
         sentence_count = len(
             [part for part in re.split(r"(?<=[.!?])\s+", description) if part.strip()]
         )
-        if not 1 <= sentence_count <= 3:
+        if not 2 <= sentence_count <= 6:
             raise GemmaValidationError(
-                f"{context} visual_description must contain 1-3 sentences."
+                f"{context} visual_description must contain 2-6 sentences."
             )
         validated_visuals.append(
             {"id": identifier, "visual_description": description}

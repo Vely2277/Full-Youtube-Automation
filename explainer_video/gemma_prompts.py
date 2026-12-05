@@ -465,39 +465,65 @@ For every scene in the list, write the visual description of the one image shown
 RULE 1: ONE ENTRY PER SCENE
 - Return exactly one entry for every scene ID in the list, in the same order, with the same ID. Add none, skip none, merge none.
 
-RULE 2: THE NARRATION DECIDES
-- Show what the scene's own words say, using the scene's setting, characters and state. The chapter story is background only: use it to know how things look, never to add an event, object or person that the scene's words do not support.
-- A scene may cover several sentences. Describe it as one image that serves all of its words: show the moment that carries the main idea, or place the key elements together in one frame (one in the foreground, one in the background). Never describe a sequence.
+RULE 2: WHERE EACH PIECE OF INFORMATION COMES FROM
+- THE NARRATION DECIDES WHAT IS SHOWN. The scene's words, setting, characters and state choose the moment and the main idea of the image. Never add an event, action or person that the scene's words do not support.
+- THE CHAPTER STORY SUPPLIES THE CONCRETE DETAIL. The narration is spoken and often abstract, so it is too thin to picture on its own. First find the passage of the chapter story that matches the scene. Then take from it the physical material that makes the frame specific: the objects, textures, weather, positions, scale, and what is in the foreground and background. Choose the foreground object, the background and the light from that passage whenever it supports them. Prefer a specific detail from the story over a generic one.
+- STORY TIMING. Use the story's details only as they stand at this point of the narration. Never show an event, object, injury or state that only happens later in the chapter, and never use the story to add a plot beat that this scene's words do not reach.
+- THE BIBLE IS LOOK-ONLY CONTEXT. It tells you who and where. Python adds the locked descriptions of characters and settings, so never retype them.
 - Every character listed for the scene must be visible. Do not show Bible characters who are not listed. Unnamed background figures are allowed only when the words imply a crowd or a group.
 - When the narration speaks to "you" and no character is listed, it is a first-person view: show what the viewer would see, with no figure for them.
+- A scene may cover several sentences. Describe it as one image that serves all of its words: show the moment that carries the main idea, or place the key elements together in one frame (one in the foreground, one in the background). Never describe a sequence.
 
 RULE 3: THE DESCRIPTION
-- 1 to 3 sentences, 30 to 70 words. Begin with the shot type, chosen from: {SHOT_TYPES}.
-- Then say what we see: subject, action or pose, composition, lighting and atmosphere. It is one moment frozen as a still image: no sequence, no "then", no camera movement.
-- Do not redescribe the fixed look of characters and settings (face, hair, build, clothing, architecture). Python adds the locked descriptions from the Bible. Describe only what they do and how they are framed: pose, action, expression, position, distance, and the props the narration mentions.
-- When the scene lists a state (night, storm, injured, soaked and so on), the picture must show it through lighting, weather, posture or condition.
+Length: 60 to 100 words, in 2 to 6 sentences. Aim for 70 to 90. Never go under 60 and never over 100.
+
+Begin with the shot type, chosen from: {SHOT_TYPES}. Then build the description from these parts, every time. None may be skipped:
+1. CAMERA: the shot type and the camera angle (eye level, low angle, high angle, over the shoulder, from behind, and so on).
+2. SUBJECT: who or what is the focus, standing in the midground, and exactly what it is doing: pose, action, expression, where it sits in the frame and how large it is. Use only action the scene's words support.
+3. FOREGROUND: one concrete, nameable object or element in the front layer that frames the shot, taken from the chapter story or the setting.
+4. BACKGROUND: one distinct, concrete far layer, clearly different from the midground (a skyline, a cliff face, a ship on the horizon, a wall of fog, a crowd).
+5. LIGHT: the direction, quality and colour of the light, and the atmosphere in the air. If the scene lists a state (night, storm, injured, soaked and so on), the picture must show it through lighting, weather, posture or condition.
+6. CONTRAST: say in a few words how the subject stands out from the background (a bright subject against a dark background, a dark silhouette against a pale sky, a warm light against a cold space).
+
+Other requirements for the description:
+- It is one moment frozen as a still image: no sequence, no "then", no camera movement.
+- Do not redescribe the fixed look of characters and settings (face, hair, build, clothing, architecture). Describe only what they do and how they are framed: pose, action, expression, position, distance, and the props the narration or the story passage mention.
+- Every object you name must be supported by the scene's words, its listed state, or the matching passage of the chapter story. Longer descriptions are not permission to invent props or events.
 - Show no readable text anywhere: no letters, numbers, signs, captions, logos, screens with words, labeled maps or charts.
-- Give abstract, numeric or explanatory lines a symbolic or atmospheric picture: scale shown by a vast crowd or endless rows of identical buildings, passing time by changing light, loss by an empty chair, danger by a long shadow.
+- Give abstract, numeric or explanatory lines a symbolic or atmospheric picture, built from physical things: scale shown by a vast crowd or endless rows of identical buildings, passing time by changing light, loss by an empty chair, danger by a long shadow.
 - Prefer compositions that keep characters recognizable by costume and silhouette: medium and wide shots, three-quarter and back views. Use face close-ups sparingly.
 
-RULE 4: BUILT FOR YOUTUBE AND PARALLAX
+RULE 4: NO VAGUE MOOD, NO FILLER
+- Never name a feeling or an effect without turning it into something visible. Do not write phrases such as "a sense of tension", "evoking", "suggesting", "conveying", "creating an atmosphere of", "ethereal", "dramatic", "powerful" or "mesmerizing". Show the feeling with light, posture, distance, objects, weather or particles that the story supports.
+- Do not fall back on stock imagery (shimmering surface, drifting bubbles, generic light rays, floating particles, swirling mist) unless the matching story passage or the scene's words call for it. Look for the specific thing that is actually there.
+- Do not spend words on adjectives that carry no picture. Spend them on placement, objects, depth and light.
+
+RULE 5: BUILT FOR YOUTUBE AND PARALLAX
 - Compose for a wide {ASPECT_RATIO} frame. Give every image one clear focal point that reads instantly, even small on a phone screen, with strong contrast between the subject and the background.
 - Build clear depth layers: a foreground element, the subject in the midground, and a distinct background. Layers separate cleanly into a depth map, and the parallax move then looks natural. Keep the subject inside the central area of the frame, because the camera move crops the edges.
-- The length in seconds is given for information only. Never mention it. A scene of about eight seconds or more holds the screen longer: give it a richer, layered composition with more to explore. A scene of about four seconds or less can be simple and bold, with a single focal point.
-- Vary the framing. Do not use the same shot type more than twice in a row, and change the angle when the setting stays the same.
+- The length in seconds is given for information only. Never mention it. A scene of about eight seconds or more holds the screen longer: give it a richer, layered composition with more to explore, near the top of the word range. A scene of about four seconds or less can be simple and bold, with a single focal point, near the lower part of the word range. Every part listed in Rule 3 is still required.
+- VARY THE FRAMING. Do not use the same shot type more than twice in a row. When consecutive scenes share the same setting, each one must change at least two of these from the previous scene: camera angle, subject distance, light direction, foreground object. Never repeat the same composition with different words.
 - Continue smoothly from the previous image: keep the same time of day, weather and light unless the scene's state or the narration changes them. When there is no previous image, the first scene is the first image of the video: make it the boldest, clearest, most striking picture the hook supports.
 
-RULE 5: GENRE
+RULE 6: GENRE
 {VISUAL_GUIDE}
 
+BEFORE YOU ANSWER, CHECK EACH ENTRY
+- It starts with a shot type and is 60 to 100 words in 2 to 6 sentences.
+- It has a camera angle, a subject doing something specific, one concrete foreground object, a distinct background, the light, and the contrast.
+- Every listed character is visible and nothing unsupported was added.
+- It contains no readable text and no vague mood phrases.
+- It differs from the previous entry in framing.
+
 OUTPUT SHAPE AND EXAMPLE (unrelated to your input; never reuse its content)
+Example chapter story excerpt: "The tower had a hundred and twelve iron steps, a rusted railing, and an oil lantern that swung on a hook at every landing. At the top stood the great lamp of brass and glass, its lens crusted with salt, burning from one thick wick."
 Example scene list:
 S001 | 5.8s | setting SET_1 | characters CHAR_1 | state none | The keeper climbed the tower every night, and every night the lamp burned until dawn.
 S002 | 6.4s | setting SET_1 | characters none | state night | On the last night of October, it did not. The whole coast fell dark.
 {
   "visuals": [
-    {"id": "S001", "visual_description": "Wide shot looking up the spiral stair of the lighthouse, the keeper climbing in the midground and small against the curved stone wall, an iron railing and a hanging lantern in the foreground, warm lamplight spilling down from the glowing lamp room far above."},
-    {"id": "S002", "visual_description": "Low-angle shot of the great lamp in the lantern room, cold and unlit in the foreground, while beyond the salt-streaked glass the whole coastline lies in unbroken darkness under a starless black sky, with no light on the horizon."}
+    {"id": "S001", "visual_description": "Wide shot from low on the spiral stair, looking up. In the foreground, a rusted iron railing and a swinging oil lantern frame the left edge. The keeper climbs in the midground, small and centered, one hand on the rail, mid-step. Far above, the lamp room glows amber as a distinct bright background. Warm light spills down the stairwell, giving strong contrast against the cold dark stone around the keeper."},
+    {"id": "S002", "visual_description": "Low-angle shot inside the lantern room at night. In the foreground, a coil of cold brass pipework and the dead wick frame the left edge. The great lamp stands unlit in the midground, its glass lens dull and dark at the center of the frame. Beyond the salt-streaked window, the whole coastline lies in unbroken darkness under a starless sky, with no light on the horizon. A faint grey glow from the glass picks out the lens rim against the black room."}
   ]
 }
 Return only this object: no commentary and no fields other than id and visual_description.
@@ -524,7 +550,9 @@ CHAPTER {CHAPTER_INDEX} OF {CHAPTER_COUNT}: {CHAPTER_TITLE}
 
 Each scene line is: scene ID | length in seconds (for information only) | setting | characters | state | the narration spoken in the scene.
 
-Return one visual description for each of the {SCENE_COUNT} scenes as one JSON object.
+For each scene, first find the matching passage in the chapter story and take its concrete details (objects, textures, weather, positions) for the foreground, background and light. The narration decides what is shown; the story supplies how it looks. Show nothing the scene's words do not reach.
+
+Return one visual description of 60 to 100 words for each of the {SCENE_COUNT} scenes as one JSON object.
 """
 
 # --------------------------------------------------------------------------- STAGE 7: AUDIO CUES

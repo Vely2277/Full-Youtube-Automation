@@ -228,9 +228,12 @@ def sample_scene_payload(narration: str):
 
 def sample_visuals(scene_ids: list[str]):
     description = (
-        "Wide shot of Maya tending the rooftop garden beneath evening clouds, "
-        "framed with clear foreground beds, a focused subject, and layered city "
-        "rooftops in soft natural light, with detail and depth across the scene."
+        "Wide shot of Maya tending the rooftop garden, framed slightly right of "
+        "center as she leans over a timber bed to press soil around a young "
+        "plant. In the foreground, a weathered watering can and leaf edge frame "
+        "the lower corner. Behind her, the city's layered rooftops recede beneath "
+        "soft evening cloud. Warm side light falls across the bed. Her silhouette "
+        "separates from the cool skyline."
     )
     return {
         "visuals": [
