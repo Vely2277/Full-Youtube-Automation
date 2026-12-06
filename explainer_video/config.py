@@ -46,8 +46,7 @@ def _optional_string(name: str) -> str | None:
 
 @dataclass(frozen=True)
 class Settings:
-    image_api_base_url: str | None
-    image_api_token: str | None
+    image_api_path: str
     image_model: str
     depth_api_base_url: str | None
     depth_api_path: str
@@ -80,9 +79,8 @@ class Settings:
     def from_env(cls) -> Settings:
         load_dotenv()
         settings = cls(
-            image_api_base_url=_optional_string("IMAGE_API_BASE_URL"),
-            image_api_token=_optional_string("IMAGE_API_TOKEN"),
-            image_model=os.getenv("IMAGE_MODEL", "z-image-turbo").strip(),
+            image_api_path=os.getenv("IMAGE_API_PATH", "/image-generation").strip(),
+            image_model=os.getenv("IMAGE_MODEL", "Z-Image-Turbo").strip(),
             depth_api_base_url=_optional_string("DEPTH_API_BASE_URL"),
             depth_api_path=os.getenv("DEPTH_API_PATH", "/depth-checker").strip(),
             depth_api_token=_optional_string("DEPTH_API_TOKEN"),
@@ -116,6 +114,10 @@ class Settings:
         return settings
 
     def validate(self) -> None:
+        if not self.image_api_path:
+            raise ValueError("IMAGE_API_PATH cannot be empty.")
+        if not self.depth_api_path:
+            raise ValueError("DEPTH_API_PATH cannot be empty.")
         if not self.image_model:
             raise ValueError("IMAGE_MODEL cannot be empty.")
         if not self.gemma_model:

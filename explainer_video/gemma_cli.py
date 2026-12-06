@@ -75,6 +75,12 @@ def _parser() -> argparse.ArgumentParser:
     for name, help_text in command_help.items():
         command = commands.add_parser(name, help=help_text)
         command.add_argument("--project", required=True, help="Saved project ID.")
+        if name == "generate-scene-assets":
+            command.add_argument(
+                "--scene-ids",
+                nargs="+",
+                help="Process only the listed scene IDs, in project order.",
+            )
         if name in {"split-narration", "run-all"}:
             command.add_argument(
                 "--skip-tts",
@@ -176,6 +182,7 @@ def run(args: argparse.Namespace) -> int:
         assets = project.generate_scene_assets(
             ServiceClient(settings),
             gemma_client=GemmaClient(settings),
+            scene_ids=getattr(args, "scene_ids", None),
         )
         print(f"Generated or verified {len(assets)} scene asset sets.")
         return 0

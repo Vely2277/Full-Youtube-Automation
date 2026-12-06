@@ -1,116 +1,318 @@
-import base64
+import json
+import tempfile
 import unittest
 from dataclasses import replace
-from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import patch
 
-from explainer_video.api import ServiceClient
+import requests
+
+from explainer_video.api import APIContractError, ServiceClient
 from explainer_video.config import Settings
 
 
+PNG_BYTES = b"\x89PNG\r\n\x1a\nvalid-test-png"
+
+
 class StubResponse:
-    def __init__(self, *, content=b"", content_type="application/json", payload=None, url=""):
+    def __init__(
+        self,
+        *,
+        status_code=200,
+        content=b"",
+        payload=None,
+        content_type="application/json",
+    ):
+        self.status_code = status_code
         self.content = content
         self.headers = {"Content-Type": content_type}
         self.payload = payload
-        self.url = url
-        self.status_code = 200
 
     def raise_for_status(self):
-        return None
+        if self.status_code >= 400:
+            raise requests.HTTPError(
+                f"HTTP {self.status_code}", response=self
+            )
 
     def json(self):
         return self.payload
 
 
 class StubSession:
-    def __init__(self, post_response, get_response=None):
-        self.post_response = post_response
-        self.get_response = get_response
+    def __init__(self, *, post_responses=(), get_responses=()):
+        self.post_responses = list(post_responses)
+        self.get_responses = list(get_responses)
         self.post_calls = []
         self.get_calls = []
 
     def post(self, url, **kwargs):
         self.post_calls.append((url, kwargs))
-        return self.post_response
+        return self.post_responses.pop(0)
 
     def get(self, url, **kwargs):
         self.get_calls.append((url, kwargs))
-        return self.get_response
+        response = self.get_responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 def api_settings() -> Settings:
     return replace(
         Settings.from_env(),
-        image_api_base_url="https://images.example/v1",
-        image_api_token="test-image-token",
-        image_model="z-image-turbo",
+        image_api_path="/image-generation",
+        image_model="Z-Image-Turbo",
         depth_api_base_url="https://depth.example",
         depth_api_path="/depth-checker",
         depth_api_token="test-depth-token",
     )
 
 
+def accepted_job(job_id, job_type):
+    return StubResponse(
+        status_code=202,
+        payload={
+            "job_id": job_id,
+            "job_type": job_type,
+            "status": "queued",
+        },
+    )
+
+
+def job_status(job_id, job_type, status, **extra):
+    return StubResponse(
+        payload={
+            "job_id": job_id,
+            "job_type": job_type,
+            "status": status,
+            **extra,
+        }
+    )
+
+
+def result_response(content=PNG_BYTES):
+    return StubResponse(content=content, content_type="image/png")
+
+
 class ApiTests(unittest.TestCase):
-    @patch("explainer_video.api.OpenAI")
-    def test_image_api_uses_openai_images_sdk_and_returns_base64_image(self, openai_class):
-        image_bytes = b"\x89PNG\r\n\x1a\nexample"
-        encoded = base64.b64encode(image_bytes).decode("ascii")
-        client = openai_class.return_value
-        client.images.generate.return_value = SimpleNamespace(
-            data=[SimpleNamespace(b64_json=encoded)]
+    def test_image_api_submits_and_polls_first_image_on_schedule(self):
+        job_id = "aaaaaaaaaaaa"
+        session = StubSession(
+            post_responses=[accepted_job(job_id, "image")],
+            get_responses=[
+                job_status(job_id, "image", "running"),
+                job_status(job_id, "image", "completed"),
+                result_response(),
+            ],
+        )
+        client = ServiceClient(api_settings(), session)
+
+        with patch("explainer_video.api.time.sleep") as sleep:
+            result = client.generate_image("test prompt")
+
+        self.assertEqual(result, PNG_BYTES)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [30, 15])
+        url, call = session.post_calls[0]
+        self.assertEqual(url, "https://depth.example/image-generation")
+        self.assertEqual(
+            call["json"],
+            {
+                "model": "Z-Image-Turbo",
+                "prompt": "test prompt",
+                "size": "1024x576",
+                "steps": 4,
+            },
+        )
+        self.assertEqual(call["headers"]["Authorization"], "Bearer test-depth-token")
+        self.assertEqual(len(session.post_calls), 1)
+        self.assertEqual(
+            [call[0] for call in session.get_calls],
+            [
+                f"https://depth.example/jobs/{job_id}",
+                f"https://depth.example/jobs/{job_id}",
+                f"https://depth.example/jobs/{job_id}/result",
+            ],
         )
 
-        settings = api_settings()
-        result = ServiceClient(settings).generate_image("test prompt")
+    def test_later_image_uses_shorter_poll_schedule(self):
+        first_id = "aaaaaaaaaaaa"
+        second_id = "bbbbbbbbbbbb"
+        session = StubSession(
+            post_responses=[
+                accepted_job(first_id, "image"),
+                accepted_job(second_id, "image"),
+            ],
+            get_responses=[
+                job_status(first_id, "image", "completed"),
+                result_response(),
+                job_status(second_id, "image", "running"),
+                job_status(second_id, "image", "running"),
+                job_status(second_id, "image", "running"),
+                job_status(second_id, "image", "running"),
+                job_status(second_id, "image", "completed"),
+                result_response(),
+            ],
+        )
+        client = ServiceClient(api_settings(), session)
+
+        with patch("explainer_video.api.time.sleep") as sleep:
+            client.generate_image("first")
+            client.generate_image("second")
+
+        self.assertEqual(
+            [call.args[0] for call in sleep.call_args_list],
+            [30, 5, 5, 5, 3, 3],
+        )
+
+    def test_existing_project_images_can_start_with_the_warm_schedule(self):
+        job_id = "121212121212"
+        session = StubSession(
+            post_responses=[accepted_job(job_id, "image")],
+            get_responses=[
+                job_status(job_id, "image", "completed"),
+                result_response(),
+            ],
+        )
+
+        with patch("explainer_video.api.time.sleep") as sleep:
+            ServiceClient(api_settings(), session).generate_image(
+                "new scene", first_image=False
+            )
+
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [5])
+
+    def test_image_result_may_use_another_decodable_image_encoding(self):
+        job_id = "131313131313"
+        image_bytes = b"\xff\xd8\xffjpeg-image-bytes"
+        session = StubSession(
+            post_responses=[accepted_job(job_id, "image")],
+            get_responses=[
+                job_status(job_id, "image", "completed"),
+                StubResponse(content=image_bytes, content_type="image/jpeg"),
+            ],
+        )
+
+        with patch("explainer_video.api.time.sleep"):
+            result = ServiceClient(api_settings(), session).generate_image("prompt")
 
         self.assertEqual(result, image_bytes)
-        openai_class.assert_called_once_with(
-            base_url="https://images.example/v1",
-            api_key="test-image-token",
-            timeout=settings.api_timeout_seconds,
-        )
-        client.images.generate.assert_called_once_with(
-            model="z-image-turbo",
-            prompt="test prompt",
-            size="1024x576",
-            response_format="b64_json",
+
+    def test_depth_job_uploads_image_polls_every_15_seconds_and_downloads_result(self):
+        job_id = "cccccccccccc"
+        session = StubSession(
+            post_responses=[accepted_job(job_id, "depth")],
+            get_responses=[
+                job_status(job_id, "depth", "running"),
+                job_status(job_id, "depth", "completed"),
+                result_response(),
+            ],
         )
 
-    def test_depth_api_gets_multipart_file_and_normal_png_response(self):
-        expected = b"\x89PNG\r\n\x1a\nexample-depth"
-        response = StubResponse(
-            content=expected,
-            content_type="image/png",
-            url="https://depth.example/depth-checker",
-        )
-        session = StubSession(response)
+        with patch("explainer_video.api.time.sleep") as sleep:
+            result = ServiceClient(api_settings(), session).estimate_depth(
+                b"source", "scene.png"
+            )
 
-        result = ServiceClient(api_settings(), session).estimate_depth(
-            b"source", "scene.png"
-        )
-
-        self.assertEqual(result, expected)
+        self.assertEqual(result, PNG_BYTES)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1.5, 1.5])
         url, call = session.post_calls[0]
         self.assertEqual(url, "https://depth.example/depth-checker")
         self.assertEqual(call["files"]["file"], ("scene.png", b"source", "image/png"))
         self.assertEqual(call["headers"]["Authorization"], "Bearer test-depth-token")
 
-    def test_depth_token_is_not_forwarded_to_cross_origin_returned_url(self):
-        image_bytes = b"\x89PNG\r\n\x1a\nremote-image"
-        response = StubResponse(
-            payload={"url": "https://cdn.example/image.png"},
-            url="https://depth.example/depth-checker",
+    def test_resumes_saved_job_without_resubmitting(self):
+        job_id = "dddddddddddd"
+        session = StubSession(
+            get_responses=[
+                job_status(job_id, "image", "completed"),
+                result_response(),
+            ]
         )
-        download_response = StubResponse(content=image_bytes, content_type="image/png")
-        session = StubSession(response, download_response)
+        client = ServiceClient(api_settings(), session)
 
-        result = ServiceClient(api_settings(), session).estimate_depth(b"source")
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "image_job.json"
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "job_id": job_id,
+                        "job_type": "image",
+                        "status": "running",
+                        "poll_profile": "first-image",
+                        "poll_count": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch("explainer_video.api.time.sleep") as sleep:
+                result = client.generate_image(
+                    "same prompt", job_state_path=state_path
+                )
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
 
-        self.assertEqual(result, image_bytes)
-        self.assertEqual(session.get_calls[0][1]["headers"], {})
+        self.assertEqual(result, PNG_BYTES)
+        self.assertEqual(session.post_calls, [])
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [15])
+        self.assertEqual(saved_state["status"], "completed")
+
+    def test_transient_status_server_error_reuses_same_job(self):
+        job_id = "eeeeeeeeeeee"
+        session = StubSession(
+            post_responses=[accepted_job(job_id, "image")],
+            get_responses=[
+                StubResponse(status_code=503),
+                job_status(job_id, "image", "completed"),
+                result_response(),
+            ],
+        )
+
+        with patch("explainer_video.api.time.sleep") as sleep:
+            ServiceClient(api_settings(), session).generate_image("prompt")
+
+        self.assertEqual(len(session.post_calls), 1)
+        self.assertEqual(
+            [call.args[0] for call in sleep.call_args_list], [30, 15]
+        )
+
+    def test_failed_job_clears_state_and_surfaces_service_error(self):
+        job_id = "ffffffffffff"
+        session = StubSession(
+            post_responses=[accepted_job(job_id, "depth")],
+            get_responses=[
+                job_status(job_id, "depth", "failed", error="model unavailable")
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "depth_job.json"
+            with patch("explainer_video.api.time.sleep"), self.assertRaisesRegex(
+                APIContractError, "model unavailable"
+            ):
+                ServiceClient(api_settings(), session).estimate_depth(
+                    b"source", job_state_path=state_path
+                )
+            self.assertFalse(state_path.exists())
+
+    def test_invalid_result_clears_job_marker(self):
+        job_id = "111111111111"
+        session = StubSession(
+            post_responses=[accepted_job(job_id, "depth")],
+            get_responses=[
+                job_status(job_id, "depth", "completed"),
+                result_response(b"not-a-png"),
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "depth_job.json"
+            with patch("explainer_video.api.time.sleep"), self.assertRaisesRegex(
+                APIContractError, "did not return a PNG"
+            ):
+                ServiceClient(api_settings(), session).estimate_depth(
+                    b"source", job_state_path=state_path
+                )
+            self.assertFalse(state_path.exists())
 
 
 if __name__ == "__main__":
     unittest.main()
-

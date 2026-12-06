@@ -98,9 +98,29 @@ class GemmaCompletionClient(Protocol):
 
 
 class SceneAssetService(Protocol):
-    def generate_image(self, prompt: str) -> bytes: ...
+    def generate_image(
+        self,
+        prompt: str,
+        *,
+        job_state_path: Path | None = None,
+        first_image: bool | None = None,
+    ) -> bytes: ...
 
-    def estimate_depth(self, image_bytes: bytes, filename: str) -> bytes: ...
+    def estimate_depth(
+        self,
+        image_bytes: bytes,
+        filename: str,
+        *,
+        job_state_path: Path | None = None,
+    ) -> bytes: ...
+
+
+def _clear_asset_job_state(path: Path | None) -> None:
+    if path is None or not path.exists():
+        return
+    if not path.is_file():
+        raise FileExistsError(f"API job state path is not a file: {path}")
+    path.unlink()
 
 
 def _retry_scene_asset_request(
@@ -108,6 +128,8 @@ def _retry_scene_asset_request(
     asset_id: str,
     request: Callable[[], bytes],
     validate: Callable[[bytes], _T],
+    *,
+    job_state_path: Path | None = None,
 ) -> _T:
     max_attempts = MAX_RETRIES + 1
     for attempt in range(1, max_attempts + 1):
@@ -116,6 +138,7 @@ def _retry_scene_asset_request(
             try:
                 return validate(response)
             except ValueError as exc:
+                _clear_asset_job_state(job_state_path)
                 raise APIContractError(
                     f"{stage} API returned an invalid image: {exc}"
                 ) from exc
@@ -604,15 +627,43 @@ class GemmaProject:
         client: SceneAssetService | None = None,
         *,
         gemma_client: GemmaCompletionClient | None = None,
+        scene_ids: list[str] | None = None,
     ) -> list[dict[str, str]]:
         settings = self.settings
         settings.validate()
         service = client or ServiceClient(settings)
         prompts = self.compile_prompts(gemma_client)
+        if scene_ids is not None:
+            if not scene_ids:
+                raise ValueError("At least one scene ID must be selected.")
+            if len(scene_ids) != len(set(scene_ids)):
+                raise ValueError("Scene IDs must not contain duplicates.")
+            available_scene_ids = {scene["scene_id"] for scene in prompts}
+            unknown_scene_ids = set(scene_ids) - available_scene_ids
+            if unknown_scene_ids:
+                raise ValueError(
+                    "Unknown scene ID(s): "
+                    + ", ".join(sorted(unknown_scene_ids))
+                )
+            selected_scene_ids = set(scene_ids)
+            prompts = [
+                scene
+                for scene in prompts
+                if scene["scene_id"] in selected_scene_ids
+            ]
         assets_root = self.path / "08_scene_assets"
         assets_root.mkdir(exist_ok=True)
         scene_assets: list[
-            tuple[dict[str, Any], str, Path, Path, Path, Path]
+            tuple[
+                dict[str, Any],
+                str,
+                Path,
+                Path,
+                Path,
+                Path,
+                Path,
+                Path,
+            ]
         ] = []
 
         for scene in prompts:
@@ -620,6 +671,8 @@ class GemmaProject:
             scene_dir = assets_root / asset_id
             source_path = scene_dir / "source.png"
             depth_path = scene_dir / "depth.png"
+            image_job_path = scene_dir / "image_job.json"
+            depth_job_path = scene_dir / "depth_job.json"
             video_path = scene_dir / "reveal.mp4"
             manifest_path = scene_dir / "scene_manifest.json"
             asset_manifest = _scene_asset_manifest(scene)
@@ -644,10 +697,13 @@ class GemmaProject:
                     source_path,
                     depth_path,
                     video_path,
+                    image_job_path,
+                    depth_job_path,
                 )
             )
 
         logger.info("Stage 1/3: generating and saving %d scene images.", len(prompts))
+        image_generation_started = False
         for index, (
             scene,
             asset_id,
@@ -655,10 +711,13 @@ class GemmaProject:
             source_path,
             depth_path,
             video_path,
+            image_job_path,
+            depth_job_path,
         ) in enumerate(scene_assets, start=1):
             if source_path.exists() and not source_path.is_file():
                 raise FileExistsError(f"Scene image path is not a file: {source_path}")
             if source_path.is_file():
+                image_generation_started = True
                 try:
                     color_bgr = read_color_image(source_path.read_bytes())
                 except ValueError as exc:
@@ -669,6 +728,7 @@ class GemmaProject:
                     )
                 else:
                     if color_bgr.shape == (settings.height, settings.width, 3):
+                        _clear_asset_job_state(image_job_path)
                         logger.info(
                             "Image confirmed (already saved) %d/%d: %s",
                             index,
@@ -683,7 +743,7 @@ class GemmaProject:
                     )
                 source_path.unlink()
 
-            for dependent_path in (depth_path, video_path):
+            for dependent_path in (depth_path, depth_job_path, video_path):
                 if dependent_path.exists():
                     if not dependent_path.is_file():
                         raise FileExistsError(
@@ -695,13 +755,18 @@ class GemmaProject:
             color_bgr = _retry_scene_asset_request(
                 "Image generation",
                 asset_id,
-                lambda scene=scene: service.generate_image(
-                    scene["final_image_prompt"]
+                lambda scene=scene, first_image=not image_generation_started: (
+                    service.generate_image(
+                        scene["final_image_prompt"],
+                        job_state_path=image_job_path,
+                        first_image=first_image,
+                    )
                 ),
                 lambda image_bytes: fit_image(
                     read_color_image(image_bytes), settings.width, settings.height
                 ),
             )
+            image_generation_started = True
             source_ok, encoded_source = cv2.imencode(".png", color_bgr)
             if not source_ok:
                 raise RuntimeError(
@@ -718,6 +783,7 @@ class GemmaProject:
                 raise RuntimeError(
                     f"Saved image for {asset_id} has unexpected dimensions."
                 )
+            _clear_asset_job_state(image_job_path)
             logger.info(
                 "Image confirmed and saved %d/%d: %s",
                 index,
@@ -735,6 +801,8 @@ class GemmaProject:
             source_path,
             depth_path,
             video_path,
+            _,
+            depth_job_path,
         ) in enumerate(scene_assets, start=1):
             if depth_path.exists() and not depth_path.is_file():
                 raise FileExistsError(f"Scene depth path is not a file: {depth_path}")
@@ -757,6 +825,7 @@ class GemmaProject:
                             f"Could not normalize the saved depth map for {asset_id}."
                         )
                     _atomic_write_bytes(depth_path, encoded_depth.tobytes())
+                    _clear_asset_job_state(depth_job_path)
                     logger.info(
                         "Depth map confirmed (already saved) %d/%d: %s",
                         index,
@@ -776,7 +845,9 @@ class GemmaProject:
                 "Depth estimation",
                 asset_id,
                 lambda: service.estimate_depth(
-                    source_path.read_bytes(), f"{asset_id}.png"
+                    source_path.read_bytes(),
+                    f"{asset_id}.png",
+                    job_state_path=depth_job_path,
                 ),
                 lambda depth_bytes: read_depth_map(
                     depth_bytes, settings.width, settings.height
@@ -796,6 +867,7 @@ class GemmaProject:
                 raise RuntimeError(
                     f"Saved depth map for {asset_id} could not be verified."
                 ) from exc
+            _clear_asset_job_state(depth_job_path)
             logger.info(
                 "Depth map confirmed and saved %d/%d: %s",
                 index,
@@ -812,6 +884,8 @@ class GemmaProject:
             source_path,
             depth_path,
             video_path,
+            _,
+            _,
         ) in enumerate(scene_assets, start=1):
             if video_path.exists() and not video_path.is_file():
                 raise FileExistsError(f"Scene video path is not a file: {video_path}")

@@ -27,7 +27,7 @@ from explainer_video.gemma import (
     has_repetition_loop,
     parse_json_response,
 )
-from explainer_video.gemma_cli import _choose_mode
+from explainer_video.gemma_cli import _choose_mode, _parser
 from explainer_video.gemma_project import GemmaProject
 from explainer_video.gemma_prompts import (
     MODE_OPTIONS,
@@ -378,20 +378,22 @@ class FakeSceneAssetClient:
         self.source_bytes = cv2.imencode(".png", source)[1].tobytes()
         self.depth_bytes = cv2.imencode(".png", depth)[1].tobytes()
         self.image_prompts = []
+        self.first_image_flags = []
         self.depth_filenames = []
         self.image_failures_remaining = image_failures
         self.depth_failures_remaining = depth_failures
         self.events = []
 
-    def generate_image(self, prompt):
+    def generate_image(self, prompt, *, job_state_path=None, first_image=None):
         self.image_prompts.append(prompt)
+        self.first_image_flags.append(first_image)
         self.events.append(("image", prompt))
         if self.image_failures_remaining:
             self.image_failures_remaining -= 1
             raise APIContractError("temporary image API failure")
         return self.source_bytes
 
-    def estimate_depth(self, image_bytes, filename):
+    def estimate_depth(self, image_bytes, filename, *, job_state_path=None):
         self.depth_filenames.append(filename)
         self.events.append(("depth", filename))
         if self.depth_failures_remaining:
@@ -402,6 +404,21 @@ class FakeSceneAssetClient:
 
 
 class GemmaTests(unittest.TestCase):
+    def test_scene_asset_cli_parses_scene_id_selection(self):
+        args = _parser().parse_args(
+            [
+                "generate-scene-assets",
+                "--project",
+                "rooftop-garden",
+                "--scene-ids",
+                "S023",
+                "S010",
+                "S019",
+            ]
+        )
+
+        self.assertEqual(args.scene_ids, ["S023", "S010", "S019"])
+
     def test_long_request_logs_waiting_heartbeat(self):
         class SlowGemmaClient:
             def complete(self, *args, **kwargs):
@@ -1059,6 +1076,55 @@ class GemmaTests(unittest.TestCase):
             )
             self.assertTrue(
                 any("Retrying in" in line for line in captured_logs.output)
+            )
+
+    def test_scene_assets_can_select_ids_in_project_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = make_project(Path(directory))
+            prompts = [
+                {
+                    "scene_id": f"S00{index}",
+                    "chapter_index": 1,
+                    "source_scene_ids": [f"S00{index}"],
+                    "source_chapter_indices": [1],
+                    "text": f"Scene {index}",
+                    "final_image_prompt": f"Detailed image prompt {index}",
+                    "start_time_ms": (index - 1) * 3000,
+                    "end_time_ms": index * 3000,
+                    "duration_ms": 3000,
+                }
+                for index in range(1, 4)
+            ]
+            client = FakeSceneAssetClient()
+            resumed_client = FakeSceneAssetClient()
+
+            def fake_encode_mp4(frames, output_path, width, height, fps):
+                Path(output_path).write_bytes(b"mock mp4")
+                return 1
+
+            with patch.object(project, "compile_prompts", return_value=prompts), patch(
+                "explainer_video.gemma_project.animation_frames",
+                return_value=[np.zeros((18, 32, 3), dtype=np.uint8)],
+            ), patch(
+                "explainer_video.gemma_project.encode_mp4",
+                side_effect=fake_encode_mp4,
+            ):
+                project.generate_scene_assets(client, scene_ids=["S001"])
+                assets = project.generate_scene_assets(
+                    resumed_client, scene_ids=["S003", "S001"]
+                )
+                with self.assertRaisesRegex(ValueError, "Unknown scene ID"):
+                    project.generate_scene_assets(
+                        resumed_client, scene_ids=["S999"]
+                    )
+
+            self.assertEqual(client.image_prompts, ["Detailed image prompt 1"])
+            self.assertEqual(resumed_client.image_prompts, ["Detailed image prompt 3"])
+            self.assertEqual(resumed_client.first_image_flags, [False])
+            self.assertEqual(len(assets), 2)
+            self.assertEqual(
+                [Path(asset["source_path"]).parent.name for asset in assets],
+                ["C01_S001", "C01_S003"],
             )
 
     def test_full_workflow_persists_history_and_artifacts(self):

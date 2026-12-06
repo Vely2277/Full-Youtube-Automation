@@ -19,7 +19,10 @@ python -m pip install -r requirements.txt
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Edit `.env` and set `IMAGE_API_BASE_URL`, `IMAGE_API_TOKEN`, and `DEPTH_API_BASE_URL`. The image API key is required and is sent by the OpenAI SDK as a bearer token. `DEPTH_API_TOKEN` is optional and is sent only to the configured depth service. Keep `.env` private.
+Edit `.env` and set `DEPTH_API_BASE_URL` and `DEPTH_API_TOKEN`. The same token
+authenticates image generation, depth estimation, job polling, and result
+downloads. Configure the service routes with `IMAGE_API_PATH` and
+`DEPTH_API_PATH`; keep `.env` private.
 
 ## Gemma story workflow
 
@@ -69,6 +72,13 @@ python run_gemma.py generate-scene-assets --project rooftop-garden
 python run_gemma.py status --project rooftop-garden
 ```
 
+To process only a few scenes without starting the rest of the project, pass
+scene IDs. The selected scenes retain their original project order:
+
+```powershell
+python run_gemma.py generate-scene-assets --project rooftop-garden --scene-ids S023 S010 S019
+```
+
 `split-narration` submits the complete narration to TTS first, then asks Gemma for
 exact chapter anchors while TTS runs. Pass `--skip-tts` to defer submission.
 `run-all` can generate scene drafts while TTS runs, but timed prompt compilation
@@ -112,10 +122,17 @@ SRT fails explicitly. Python compiles image prompts from the locked art style,
 setting and character descriptions, temporary state, and the scene-specific visual
 description; narration is never included in the image prompt.
 
-`generate-scene-assets` sends each compiled prompt individually to the configured
-image API in three resumable passes: it first generates, validates, and saves every
-source PNG; then generates and saves each matching depth map; finally, it renders
-all scene videos locally. Assets are stored under
+`generate-scene-assets` sends one job at a time to the configured asynchronous
+image/depth API in three resumable passes: it first generates, validates, and
+saves every source PNG; then generates and saves each matching depth map; finally,
+it renders all selected scene videos locally. Each accepted job is polled by its
+job ID and its result is downloaded before the next job starts. Image jobs are
+strictly sequential; the entire image pass completes before the depth pass starts.
+Polling waits are 30, 15, 10, 10, then 5 seconds repeatedly for the first image;
+later images use 5, 5, 5, then 3 seconds repeatedly. Depth jobs use a 1.5-second
+interval. Pending job IDs and poll progress are saved beside each scene, so
+restarting the command resumes accepted jobs instead of submitting duplicates.
+Assets are stored under
 `08_scene_assets/Cxx_Sxxx/`. A generated image is confirmed in the command output
 only after its saved PNG can be decoded at the configured dimensions. Image and
 depth requests retry up to three times after the initial attempt when the service
@@ -152,26 +169,27 @@ assembling the final multi-scene video remains a separate editor step.
 
 ## API contract
 
-Set `IMAGE_API_BASE_URL` to the OpenAI-compatible API base URL, including `/v1` (for example, `https://your-image-service.example/v1`). The OpenAI SDK calls its Images generations route. `DEPTH_API_BASE_URL` is combined with `DEPTH_API_PATH` (default `/depth-checker`).
+`DEPTH_API_BASE_URL` is the shared service origin. The client joins it with
+`IMAGE_API_PATH` (default `/image-generation`) and `DEPTH_API_PATH` (default
+`/depth-checker`). Both POST routes require `DEPTH_API_TOKEN` and return HTTP
+202 with a `job_id`, `job_type`, and queued status. The client polls
+`GET /jobs/{job_id}` until the job is completed, then downloads
+`GET /jobs/{job_id}/result`. The token is sent to these same-origin routes; no
+service-provided URL is followed.
 
 ### Image generation
 
-Image generation uses the OpenAI Python SDK with `client.images.generate`. The request uses the model, prompt, and configured size, and asks for base64 output:
-
-```json
-{
-  "model": "z-image-turbo",
-  "prompt": "A simple 2D vector explainer illustration",
-  "size": "1024x576",
-  "response_format": "b64_json"
-}
-```
-
-The API key is read from `IMAGE_API_TOKEN`; set it in your local `.env`. The model defaults to `z-image-turbo`; change `IMAGE_MODEL` if your service expects a different identifier. The returned `data[0].b64_json` is decoded into the source image.
+The image POST uses JSON containing `prompt`, `model`, `size`, and `steps`. The
+model defaults to `Z-Image-Turbo`, the size follows `WIDTH` and `HEIGHT`, and
+steps is 4. The result endpoint must return encoded image data that the local
+image decoder can read; it is normalized and saved as PNG.
 
 ### Depth estimation
 
-The client sends a multipart POST with the normalized source PNG in the `file` field. The default expected response is a single-channel, 8-bit grayscale PNG, normalized from 0 to 255. JSON base64 or URL responses are also accepted. Returned depth maps are resized locally to match the source dimensions if needed.
+The depth POST sends the normalized source PNG as multipart field `file`. Its
+result endpoint returns a single-channel, 8-bit grayscale PNG, normalized from
+0 to 255. Returned depth maps are resized locally to match the source dimensions
+if needed.
 
 The normalized depth convention must be checked against a sample: by default, higher values are treated as nearer foreground. Set `DEPTH_INVERT=true` (or use `--depth-invert`) if the service uses the opposite polarity. Depth helps order local regions from near to far; it is not treated as an object-segmentation map.
 
