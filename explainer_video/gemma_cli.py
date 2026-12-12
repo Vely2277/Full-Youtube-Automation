@@ -7,6 +7,7 @@ import sys
 
 from explainer_video.api import ServiceClient
 from explainer_video.config import Settings
+from explainer_video.editor import assemble_project_video
 from explainer_video.gemma import GemmaClient
 from explainer_video.gemma_project import GemmaProject
 from explainer_video.gemma_prompts import MODE_OPTIONS, normalize_mode
@@ -66,6 +67,10 @@ def _parser() -> argparse.ArgumentParser:
         "all-scenes": "Generate every remaining chapter's scenes in order.",
         "compile-prompts": "Generate visuals for timed scenes and compile image prompts.",
         "generate-scene-assets": "Generate, depth-check, and render each scene prompt.",
+        "assemble-video": "Join rendered scenes and mux the complete narration.",
+        "plan-audio": "Generate and validate the whole-project audio plan.",
+        "review-audio": "Audit the saved audio plan and safely apply valid patches.",
+        "search-download-audio": "Search, rank, and download top CC0 assets for the reviewed plan.",
         "start-tts": "Submit the full narration file to TTS without waiting.",
         "collect-tts": "Resume the saved TTS job and download WAV and SRT.",
         "run-all": "Run story, scenes, and prompt compilation when TTS timing is ready.",
@@ -80,6 +85,25 @@ def _parser() -> argparse.ArgumentParser:
                 "--scene-ids",
                 nargs="+",
                 help="Process only the listed scene IDs, in project order.",
+            )
+        if name == "assemble-video":
+            command.add_argument(
+                "--overwrite",
+                action="store_true",
+                help="Replace the existing final video.",
+            )
+        if name == "plan-audio":
+            command.add_argument(
+                "--overwrite",
+                action="store_true",
+                help="Replace the existing validated audio plan.",
+            )
+        if name == "search-download-audio":
+            command.add_argument(
+                "--max-results-per-query",
+                type=int,
+                default=5,
+                help="Maximum provider results to inspect for each search term.",
             )
         if name in {"split-narration", "run-all"}:
             command.add_argument(
@@ -123,6 +147,23 @@ def run(args: argparse.Namespace) -> int:
     if args.command == "status":
         print(json.dumps(project.status(), ensure_ascii=False, indent=2))
         return 0
+    if args.command == "plan-audio":
+        plan_path = project.plan_audio(
+            GemmaClient(settings),
+            overwrite=args.overwrite,
+        )
+        print(f"Validated whole-project audio plan saved: {plan_path}")
+        return 0
+    if args.command == "review-audio":
+        result = project.review_audio(GemmaClient(settings))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "search-download-audio":
+        result = project.search_download_audio(
+            max_results_per_query=args.max_results_per_query,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 1 if result["missing_cues"] else 0
     if args.command == "chat":
         _chat_loop(project, GemmaClient(settings))
         return 0
@@ -185,6 +226,14 @@ def run(args: argparse.Namespace) -> int:
             scene_ids=getattr(args, "scene_ids", None),
         )
         print(f"Generated or verified {len(assets)} scene asset sets.")
+        return 0
+    if args.command == "assemble-video":
+        output_path = assemble_project_video(
+            project.path,
+            settings,
+            overwrite=args.overwrite,
+        )
+        print(f"Final video saved: {output_path}")
         return 0
     if args.command == "start-tts":
         submission = project.start_tts(TTSClient(settings))

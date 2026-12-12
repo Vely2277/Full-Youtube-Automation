@@ -207,16 +207,21 @@ class GemmaClient:
         schema: dict[str, Any] | None = None,
         temperature: float | None = None,
         extra_body: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
     ) -> ChatReply:
         if not messages:
             raise ValueError("At least one chat message is required.")
         if (schema_name is None) != (schema is None):
             raise ValueError("Schema name and schema must be supplied together.")
+        if max_tokens is not None and (
+            type(max_tokens) is not int or max_tokens <= 0
+        ):
+            raise ValueError("max_tokens must be a positive integer.")
 
         request: dict[str, Any] = {
             "model": self.settings.gemma_model,
             "messages": messages,
-            "max_tokens": MAX_GENERATION_TOKENS,
+            "max_tokens": max_tokens or MAX_GENERATION_TOKENS,
         }
         if temperature is not None:
             request["temperature"] = temperature

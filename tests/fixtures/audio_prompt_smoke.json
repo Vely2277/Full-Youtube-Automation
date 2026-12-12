@@ -1,0 +1,39 @@
+{
+  "title": "The Greenhouse at Dusk",
+  "story_summary": "Lila enters a greenhouse during a rainstorm to find her father's notebook before the last train passes.",
+  "sound_brief": "Keep the narration clear and the score restrained. Use only a few quiet, story-supported sounds.",
+  "request_scope": "CHAPTER 1 OF 1",
+  "music_direction_lock": "none",
+  "carry_over": "none",
+  "other_chapters_outline": "none",
+  "scenes": [
+    {
+      "scene_id": "S101",
+      "start_seconds": 0.0,
+      "end_seconds": 8.0,
+      "voiceover": "At dusk, Lila eased the greenhouse door open with a brass key.",
+      "visual": "A still illustration shows Lila holding a brass key at the greenhouse door; raindrops bead on the glass panes."
+    },
+    {
+      "scene_id": "S102",
+      "start_seconds": 8.0,
+      "end_seconds": 16.0,
+      "voiceover": "Rain tapped the roof while she searched the workbench for her father's notebook.",
+      "visual": "Inside the greenhouse, rain beads on the glass roof above rows of pots and a wooden workbench."
+    },
+    {
+      "scene_id": "S103",
+      "start_seconds": 16.0,
+      "end_seconds": 24.0,
+      "voiceover": "She found a damp page beneath the seed tray and read the first line.",
+      "visual": "Lila stands beside the workbench; a damp notebook page lies partly beneath a seed tray near her hand."
+    },
+    {
+      "scene_id": "S104",
+      "start_seconds": 24.0,
+      "end_seconds": 32.0,
+      "voiceover": "Beyond the glass, the last train sounded its low horn across the dark fields.",
+      "visual": "The greenhouse window frames a dark field and a distant railway line, with soft rain on the glass."
+    }
+  ]
+}

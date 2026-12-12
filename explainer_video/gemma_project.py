@@ -16,8 +16,14 @@ from typing import Any, Callable, Protocol, TypeVar
 
 import cv2
 
-from explainer_video.api import APIContractError, ServiceClient
+from explainer_video.api import (
+    APIContractError,
+    JobFailedError,
+    JobSubmissionError,
+    ServiceClient,
+)
 from explainer_video.config import Settings
+from explainer_video.editor import FINAL_VIDEO_FILENAME
 from explainer_video.gemma import (
     ChatReply,
     GemmaClient,
@@ -94,6 +100,7 @@ class GemmaCompletionClient(Protocol):
         schema: dict[str, Any] | None = None,
         temperature: float | None = None,
         extra_body: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
     ) -> ChatReply: ...
 
 
@@ -142,6 +149,10 @@ def _retry_scene_asset_request(
                 raise APIContractError(
                     f"{stage} API returned an invalid image: {exc}"
                 ) from exc
+        except (JobFailedError, JobSubmissionError) as exc:
+            raise RuntimeError(
+                f"{stage} for {asset_id} stopped after one job failure: {exc}"
+            ) from exc
         except APIContractError as exc:
             if attempt == max_attempts:
                 raise RuntimeError(
@@ -621,6 +632,54 @@ class GemmaProject:
         compiled = compile_image_prompts(bible, manifest)
         _atomic_write_json(self.path / "07_image_prompts.json", compiled)
         return compiled
+
+    def plan_audio(
+        self,
+        client: GemmaCompletionClient,
+        *,
+        overwrite: bool = False,
+    ) -> Path:
+        from explainer_video.audio_workflow import plan_project_audio
+
+        return plan_project_audio(self, client, overwrite=overwrite)
+
+    def review_audio(self, client: GemmaCompletionClient) -> dict[str, Any]:
+        from explainer_video.audio_workflow import review_project_audio
+
+        return review_project_audio(self, client)
+
+    def search_download_audio(
+        self,
+        *,
+        max_results_per_query: int = 5,
+    ) -> dict[str, Any]:
+        from explainer_video.audio_workflow import AUDIO_PLAN_PATH, AUDIO_SOUNDS_PATH
+
+        status = self.status()
+        if status["audio_review_ready"] is not True:
+            raise ValueError("Complete audio planning and review before searching assets.")
+        plan_path = self.path / AUDIO_PLAN_PATH
+        plan_bytes = plan_path.read_bytes()
+        try:
+            plan = json.loads(plan_bytes)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Saved audio plan is invalid JSON: {plan_path}") from exc
+        if not isinstance(plan, dict):
+            raise ValueError("Saved audio plan must be a JSON object.")
+        try:
+            from explainer_video.audio_library import search_and_download_audio_assets
+        except ModuleNotFoundError as exc:
+            if exc.name == "soundfetch":
+                raise RuntimeError(
+                    "Install the project's requirements to enable audio search/download."
+                ) from exc
+            raise
+        return search_and_download_audio_assets(
+            plan,
+            self.path / AUDIO_SOUNDS_PATH,
+            plan_ref=hashlib.sha256(plan_bytes).hexdigest(),
+            max_results_per_query=max_results_per_query,
+        )
 
     def generate_scene_assets(
         self,
@@ -1112,6 +1171,10 @@ class GemmaProject:
             scene_count = len(scene_manifest)
         scene_chapters = len(list((self.path / "06_scenes").glob("C[0-9][0-9].json")))
         assets_root = self.path / "08_scene_assets"
+        final_video_path = self.path / FINAL_VIDEO_FILENAME
+        final_video_ready = (
+            final_video_path.is_file() and final_video_path.stat().st_size > 0
+        )
         job_path = self.path / "05_tts_job.json"
         tts_job = _read_json_object(job_path) if job_path.is_file() else {}
         tts_ready = self._tts_audio_ready()
@@ -1177,9 +1240,11 @@ class GemmaProject:
             next_stage = "compile-prompts"
         elif assets_complete < scene_count:
             next_stage = "generate-scene-assets"
+        elif not final_video_ready:
+            next_stage = "assemble-video"
         else:
             next_stage = "complete"
-        return {
+        project_status = {
             "project_id": self.metadata["project_id"],
             "title": self.title,
             "mode": normalize_mode(self.metadata.get("mode", "documentary")),
@@ -1202,9 +1267,16 @@ class GemmaProject:
             "image_prompts_ready": prompts_ready,
             "scene_assets_complete": assets_complete,
             "scene_assets_total": scene_count,
+            "final_video_ready": final_video_ready,
             "messages_saved": len(self.messages),
             "next_stage": next_stage,
         }
+        from explainer_video.audio_workflow import get_audio_status
+
+        project_status.update(
+            get_audio_status(self, project_status=project_status)
+        )
+        return project_status
 
     def _generate_text(
         self,

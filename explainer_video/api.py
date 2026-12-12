@@ -4,7 +4,9 @@ import json
 import logging
 import re
 import time
+import uuid
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -15,6 +17,14 @@ from explainer_video.config import Settings
 
 class APIContractError(RuntimeError):
     """Raised when a configured service does not return a supported response."""
+
+
+class JobSubmissionError(APIContractError):
+    """Raised when a job submission cannot be safely repeated."""
+
+
+class JobFailedError(APIContractError):
+    """Raised when the service reports that an accepted job has failed."""
 
 
 logger = logging.getLogger(__name__)
@@ -82,13 +92,20 @@ def _save_job_state(path: Path | None, state: dict[str, Any]) -> None:
     if path is None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = path.with_name(path.name + ".tmp")
+    temporary_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         temporary_path.write_text(
             json.dumps(state, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-        temporary_path.replace(path)
+        for attempt in range(5):
+            try:
+                temporary_path.replace(path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.1 * (2**attempt))
     except OSError as exc:
         temporary_path.unlink(missing_ok=True)
         raise OSError(f"Could not save API job state: {path}") from exc
@@ -117,6 +134,7 @@ class ServiceClient:
         self.settings = settings
         self.session = session or requests.Session()
         self._image_jobs_submitted = 0
+        self._job_lock = Lock()
 
     def _headers(self) -> dict[str, str]:
         if not self.settings.depth_api_token:
@@ -160,22 +178,29 @@ class ServiceClient:
                 timeout=self.settings.api_timeout_seconds,
             )
         except requests.RequestException as exc:
-            raise APIContractError(
+            raise JobSubmissionError(
                 f"{job_type.title()} job submission request failed."
             ) from exc
         if response.status_code != 202:
             try:
                 response.raise_for_status()
             except requests.RequestException as exc:
-                raise APIContractError(
+                raise JobSubmissionError(
                     f"{job_type.title()} job submission returned HTTP "
                     f"{response.status_code}."
                 ) from exc
-            raise APIContractError(
+            raise JobSubmissionError(
                 f"{job_type.title()} job submission must return HTTP 202."
             )
 
-        payload = _response_json(response, f"{job_type.title()} job submission")
+        try:
+            payload = _response_json(
+                response, f"{job_type.title()} job submission"
+            )
+        except APIContractError as exc:
+            raise JobSubmissionError(
+                f"{job_type.title()} job submission returned invalid job details."
+            ) from exc
         job_id = payload.get("job_id")
         if (
             payload.get("job_type") != job_type
@@ -183,7 +208,7 @@ class ServiceClient:
             or not isinstance(job_id, str)
             or not _JOB_ID_PATTERN.fullmatch(job_id)
         ):
-            raise APIContractError(
+            raise JobSubmissionError(
                 f"{job_type.title()} job submission returned invalid job details."
             )
         state = {
@@ -318,7 +343,7 @@ class ServiceClient:
             if status == "failed":
                 error = payload.get("error")
                 _remove_job_state(job_state_path)
-                raise APIContractError(
+                raise JobFailedError(
                     f"{job_type.title()} job {job_id} failed: "
                     f"{error if isinstance(error, str) else 'unspecified service error'}"
                 )
@@ -350,20 +375,21 @@ class ServiceClient:
         job_state_path: Path | None = None,
         image_poll_profile: str | None = None,
     ) -> bytes:
-        state = _load_job_state(job_state_path, job_type)
-        if state is None:
-            state = self._submit_job(
-                endpoint,
-                job_type,
-                headers,
-                json_payload=json_payload,
-                files=files,
-                job_state_path=job_state_path,
-                image_poll_profile=image_poll_profile,
-            )
-        elif job_type == "image":
-            self._image_jobs_submitted = max(self._image_jobs_submitted, 1)
-        return self._poll_job(state, headers, job_state_path)
+        with self._job_lock:
+            state = _load_job_state(job_state_path, job_type)
+            if state is None:
+                state = self._submit_job(
+                    endpoint,
+                    job_type,
+                    headers,
+                    json_payload=json_payload,
+                    files=files,
+                    job_state_path=job_state_path,
+                    image_poll_profile=image_poll_profile,
+                )
+            elif job_type == "image":
+                self._image_jobs_submitted = max(self._image_jobs_submitted, 1)
+            return self._poll_job(state, headers, job_state_path)
 
     def generate_image(
         self,

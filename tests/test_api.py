@@ -1,5 +1,6 @@
 import json
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -7,7 +8,12 @@ from unittest.mock import patch
 
 import requests
 
-from explainer_video.api import APIContractError, ServiceClient
+from explainer_video.api import (
+    APIContractError,
+    JobFailedError,
+    JobSubmissionError,
+    ServiceClient,
+)
 from explainer_video.config import Settings
 
 
@@ -286,12 +292,83 @@ class ApiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "depth_job.json"
             with patch("explainer_video.api.time.sleep"), self.assertRaisesRegex(
-                APIContractError, "model unavailable"
+                JobFailedError, "model unavailable"
             ):
                 ServiceClient(api_settings(), session).estimate_depth(
                     b"source", job_state_path=state_path
                 )
             self.assertFalse(state_path.exists())
+
+    def test_submission_error_is_not_retried(self):
+        session = StubSession(post_responses=[StubResponse(status_code=503)])
+
+        with self.assertRaises(JobSubmissionError):
+            ServiceClient(api_settings(), session).generate_image("prompt")
+
+        self.assertEqual(len(session.post_calls), 1)
+
+    def test_client_does_not_start_a_second_job_before_first_finishes(self):
+        first_status_started = threading.Event()
+        release_first_status = threading.Event()
+        second_post_started = threading.Event()
+
+        class BlockingSession:
+            def __init__(self):
+                self.post_calls = []
+                self.post_calls_lock = threading.Lock()
+
+            def post(self, url, **kwargs):
+                with self.post_calls_lock:
+                    job_number = len(self.post_calls)
+                    self.post_calls.append((url, kwargs))
+                    if job_number == 1:
+                        second_post_started.set()
+                job_id = (
+                    "aaaaaaaaaaaa" if job_number == 0 else "bbbbbbbbbbbb"
+                )
+                return accepted_job(job_id, "image")
+
+            def get(self, url, **kwargs):
+                if url.endswith("/result"):
+                    return result_response()
+                job_id = url.rsplit("/", 1)[-1]
+                if job_id == "aaaaaaaaaaaa":
+                    first_status_started.set()
+                    if not release_first_status.wait(timeout=5):
+                        raise requests.ConnectionError("test timed out")
+                return job_status(job_id, "image", "completed")
+
+        session = BlockingSession()
+        client = ServiceClient(api_settings(), session)
+        results = []
+        errors = []
+
+        def generate(prompt):
+            try:
+                results.append(client.generate_image(prompt))
+            except Exception as exc:
+                errors.append(exc)
+
+        first = threading.Thread(target=generate, args=("first",))
+        second = threading.Thread(target=generate, args=("second",))
+        with patch("explainer_video.api.time.sleep"):
+            first.start()
+            try:
+                self.assertTrue(first_status_started.wait(timeout=2))
+                second.start()
+                self.assertFalse(second_post_started.wait(timeout=0.1))
+            finally:
+                release_first_status.set()
+                first.join(timeout=5)
+                if second.ident is not None:
+                    second.join(timeout=5)
+
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertTrue(second_post_started.is_set())
+        self.assertEqual(len(session.post_calls), 2)
+        self.assertEqual(results, [PNG_BYTES, PNG_BYTES])
+        self.assertEqual(errors, [])
 
     def test_invalid_result_clears_job_marker(self):
         job_id = "111111111111"

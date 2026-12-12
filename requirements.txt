@@ -4,5 +4,7 @@ python-dotenv>=1.0
 requests>=2.32
 imageio-ffmpeg>=0.5
 openai>=1.12.0
+jsonschema>=4.21
 scikit-image>=0.24
+soundfetch @ git+https://github.com/Losera/soundfetch.git@5cb3d7f61fb7f7fd93823e7c2b983a739c3adac1
 

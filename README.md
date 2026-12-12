@@ -69,6 +69,7 @@ python run_gemma.py all-scenes --project rooftop-garden
 python run_gemma.py collect-tts --project rooftop-garden
 python run_gemma.py compile-prompts --project rooftop-garden
 python run_gemma.py generate-scene-assets --project rooftop-garden
+python run_gemma.py assemble-video --project rooftop-garden
 python run_gemma.py status --project rooftop-garden
 ```
 
@@ -134,18 +135,111 @@ interval. Pending job IDs and poll progress are saved beside each scene, so
 restarting the command resumes accepted jobs instead of submitting duplicates.
 Assets are stored under
 `08_scene_assets/Cxx_Sxxx/`. A generated image is confirmed in the command output
-only after its saved PNG can be decoded at the configured dimensions. Image and
-depth requests retry up to three times after the initial attempt when the service
-fails or returns invalid image data; if all four attempts fail, the command stops
-with an explicit error and preserves assets already saved for the next run.
+only after its saved PNG can be decoded at the configured dimensions. Each
+service client serializes submission, polling, and download, and the project
+pipeline starts the next scene only after the current result is saved. A terminal
+job failure or ambiguous submission failure stops immediately instead of sending
+a replacement request; rerun after resolving the service issue. Recoverable
+poll/download errors reuse the saved job ID, and invalid completed image data can
+be retried up to three times after the initial attempt.
 Completed stage outputs are reused on reruns, and renders are written to temporary
 files before being saved, so a failed later stage does not require regenerating
 earlier assets. Each asset folder records its source scenes, prompt, and timing;
 assets are reused only when that manifest still matches, preventing pre-merge or
 out-of-date renders from being mistaken for the current scene. The image API
 receives the compiled text prompt only; it does not receive character or setting
-reference images. Audio mood/SFX cue generation is defined in the prompt suite but
-is not part of this active workflow.
+reference images. Audio planning and review are available as separate production
+Gemma stages and do not block this render workflow.
+
+### Whole-project audio planning and review
+
+After TTS, scene timing, visuals, and image prompts are ready, the project CLI
+can create and validate a whole-project audio plan with the saved audio prompt.
+Review it with the unchanged master review prompt:
+
+```powershell
+python -m explainer_video.gemma_cli plan-audio --project what-if-born-whale
+python -m explainer_video.gemma_cli review-audio --project what-if-born-whale
+```
+
+The validated plan is saved to `10_audio\audio_plan.json`. Raw planner and
+reviewer responses are retained as numbered `audio_script_validation_N.txt`
+and `audio_review_validation_N.txt` files before parsing. Review conversation
+context is kept in the single project file
+`10_audio\audio_review_context.json` and supplied on the next review call.
+Python verifies complete item/field audit coverage, source quotes, plan text,
+stable targets, and expected-old-value guards; it applies the patch set only
+when the complete result passes the normal audio-plan validator. Use
+`--overwrite` with `plan-audio` only when intentionally replacing the saved
+plan. The project status reports `audio_next_stage` separately, so planning
+does not block the existing scene-render or narration-only video workflow.
+
+After review, search and download the top-ranked CC0 result for every planned
+cue:
+
+```powershell
+python run_gemma.py search-download-audio --project what-if-born-whale
+```
+
+The project-scoped `10_audio\sounds` folder stores downloaded files,
+`audio_candidates.json` metadata, Soundfetch manifests, and
+`audio_assignments.json`. Search metadata is retained locally so it can also be
+searched without contacting a provider:
+
+```powershell
+python -m explainer_video.audio_library local-search `
+  --sounds-dir workspace\gemma_projects\what-if-born-whale\10_audio\sounds `
+  --query "greenhouse door creak"
+```
+
+Automatic selection is restricted to CC0. PDM results stay in the local catalog
+until their original-source public-domain status has been confirmed; conditional
+licenses are excluded. Results are ranked by how many cue search terms they
+match, metadata text relevance, and provider rank, then the first eligible CC0
+result is downloaded directly into `sounds`. Missing CC0 results are reported
+instead of silently treating the cue as assigned. This stage does not mix or
+render audio; those remain separate editor work.
+
+Every audio-planning request includes the full [`audio_transitions.txt`](./audio_transitions.txt)
+catalog. The planner and audio-library search validate selected transition IDs
+against that catalog, and optional scene-bridge cues become audio search queries.
+This is planning and asset discovery only: the final-video editor does not yet
+render these transition choices.
+
+Soundfetch is pinned to the inspected 0.5.0 beta commit. It searches Openverse
+first and uses Internet Archive only when a query returns no eligible Openverse
+result. Only CC0 and Public Domain Mark (PDM) candidates are retained; CC BY,
+noncommercial, unknown, and other conditional licenses are excluded. PDM
+candidates require a separate explicit confirmation that the original source
+establishes public-domain status before manual download. Inspect the original landing page; Openverse
+aggregates metadata and does not certify the underlying license.
+The review catalog exposes only eligible candidates; Soundfetch's append-only
+search manifest also keeps excluded provider results for auditability.
+Source URLs, license metadata, Soundfetch JSONL manifests, and a local SHA-256
+are retained in the chosen library directory. The hash identifies the downloaded
+file; it does not independently certify its license or origin.
+
+For manual review or PDM downloads, the standalone library commands remain
+available:
+
+```powershell
+python -m explainer_video.audio_library search `
+  --plan-file workspace\gemma_projects\what-if-born-whale\10_audio\whole_project_test_plan.json `
+  --library-dir workspace\gemma_projects\what-if-born-whale\10_audio\library
+python -m explainer_video.audio_library list `
+  --library-dir workspace\gemma_projects\what-if-born-whale\10_audio\library
+python -m explainer_video.audio_library approve `
+  --library-dir workspace\gemma_projects\what-if-born-whale\10_audio\library --candidate CANDIDATE_ID
+python -m explainer_video.audio_library download `
+  --library-dir workspace\gemma_projects\what-if-born-whale\10_audio\library --candidate CANDIDATE_ID
+```
+
+For a PDM candidate, inspect its original source/landing page first and add
+`--confirm-pdm-source` to the approval command only if that source confirms
+public-domain status. Soundfetch 0.5.0 is a beta and upstream does not release-test
+Windows; installation and import were verified locally with Python 3.13. This
+stage only discovers and downloads licensed assets. It does not mix or place
+them, and it does not alter narration or production Gemma behavior.
 
 Scene render duration comes from the timed scene start and end. The animation
 phases use these duration tiers, in draw / B&W hold / color wipe / final hold
@@ -164,8 +258,12 @@ python run_gemma.py status --project rooftop-garden
 Type `/exit` to leave chat. The TTS service uses its configured default voice;
 `TTS_API_BASE_URL` is the base URL without `/generate-file`. The job is persisted
 and polled only when `collect-tts` is run. Completed WAV and SRT files are
-validated before being saved. Scene timing is included in the prompt manifest;
-assembling the final multi-scene video remains a separate editor step.
+validated before being saved. Scene timing is included in the prompt manifest. `assemble-video` validates that
+the rendered clips match the saved, contiguous scene timing and the full
+narration WAV duration, then joins the clips in project order and muxes the WAV
+as the only audio track. It saves `09_final_video.mp4` without overwriting an
+existing file; pass `--overwrite` to replace it. The status command reports
+`assemble-video` as the next stage until that output exists.
 
 ## API contract
 

@@ -1,0 +1,50 @@
+AUDIO TRANSITION CATALOG
+Version: 1
+
+The IDs below are the only allowed transition selections. Choose sparingly and
+only where the story, narration, or scene change benefits. For scene-bridge
+accents, select at most one cue per boundary and leave the boundary empty when
+silence or the existing music/ambience is better. These are planning recipes;
+the current final-video editor does not render them yet.
+
+Each entry uses:
+ID | contexts | name | when to choose | rendering intent | search hints
+
+TRACK HANDOFF METHODS
+fade_in | music_in,ambience_in | gradual fade in | Start a new cue gently when it should emerge from silence. | Raise the cue from silence over a short controlled ramp. | none
+fade_out | music_out,ambience_out | gradual fade out | End a cue gently or leave a quiet gap before a later cue. | Lower the cue to silence over a short controlled ramp. | none
+crossfade | music_in,music_out,ambience_in,ambience_out | smooth crossfade | Blend adjacent cues when their moods or environments should flow together. Both sides of the handoff must select crossfade. | Overlap outgoing and incoming cues while the outgoing level falls and the incoming level rises. | none
+cut | music_in,music_out,ambience_in,ambience_out | intentional cut | Switch abruptly only for a clear, deliberate story or environment change. Both sides of the handoff must select cut. | End the outgoing cue and start the incoming cue at the same boundary without overlap. | none
+hard_stop | music_out | hard stop | Stop music abruptly only for a deliberate dramatic break; do not use as a routine ending. | Stop the music at the section boundary without a fade. | none
+natural_end | music_out | natural musical ending | Let the music resolve naturally at the end of the project or a complete musical thought. | Preserve the source ending; do not force a fade or abrupt stop. | none
+continues_previous | music_in,ambience_in | continue previous chapter cue | Use only for a chapter-part request when the supplied carry-over names the cue that continues. | Join the existing cue without restarting it. | none
+continues_into_next | music_out,ambience_out | continue into next chapter | Use only for a chapter-part request when the story continues in a later chapter and the cue should remain active. | Leave the cue open for the next chapter to join. | none
+
+OPTIONAL SCENE-BRIDGE ACCENTS
+bridge_soft_whoosh | scene_bridge | soft airy whoosh | Mark a meaningful visual or narrative change that benefits from a light sweep; avoid routine scene changes. | Use a short, low-intensity whoosh and fade its tail. | soft airy whoosh, gentle transition sweep, quiet cinematic whoosh
+bridge_reverse_swell | scene_bridge | reverse swell | Build quiet anticipation before a genuine reveal or turning point. | Reverse a suitable soft texture and fade it into the boundary. | reverse ambience swell, reversed soft cymbal, gentle reverse sweep
+bridge_water_wash | scene_bridge | water wash | Join scenes where a continuous water environment is clearly relevant. | Use a brief water texture that crosses the boundary without a distinct splash event. | soft water wash, underwater water sweep, gentle ocean swell
+bridge_underwater_swell | scene_bridge | underwater swell | Connect underwater scenes when depth or scale changes meaningfully. | Use a low, diffuse aquatic swell; keep it beneath narration. | underwater ambience swell, deep water sweep, soft underwater whoosh
+bridge_low_riser | scene_bridge | low tonal riser | Increase tension toward a clearly narrated danger or reveal. | Use a restrained low-frequency rise that resolves at the boundary. | low cinematic riser, subtle bass swell, soft tension rise
+bridge_high_shimmer | scene_bridge | high shimmer | Suggest a meaningful reveal or change in perspective without a bright melody. | Use a brief, soft high-frequency texture; avoid sharp or piercing tones. | soft tonal shimmer, airy high swell, gentle shimmering sweep
+bridge_soft_impact | scene_bridge | soft impact | Emphasize a narrated turning point that needs a clear but restrained accent. | Use a short muted impact with a controlled tail; never imply an unmentioned physical collision. | soft muted impact, subtle cinematic thump, quiet transition hit
+bridge_muted_impact | scene_bridge | muted low impact | Give a serious narrative shift weight without a loud crash. | Use a soft low impact and short tail; keep it non-literal unless the narration supports an event. | muted low impact, soft low thump, restrained transition impact
+bridge_bubble_trail | scene_bridge | bubble trail | Join scenes with an explicitly underwater setting when bubbles are supported by the visuals. | Use a few quiet bubbles as a short transition texture, not as a new narrated event. | soft underwater bubbles, small bubble trail, gentle bubbling water
+bridge_pressure_rumble | scene_bridge | pressure rumble | Support a clearly established shift into deeper or more threatening water. | Use a short, subdued low rumble; do not imply an attack or impact. | deep water rumble, subtle low ocean drone, underwater pressure tone
+bridge_filtered_noise_sweep | scene_bridge | filtered noise sweep | Suggest a broad change in scale or atmosphere when a neutral sweep fits. | Filter a soft noise texture into and out of the boundary. | soft filtered noise sweep, gentle broadband whoosh, subtle noise riser
+bridge_lowpass_sweep | scene_bridge | low-pass sweep | Muffle the transition into a darker or more distant scene. | Gradually reduce high frequencies across a short texture; do not obscure narration. | muffled transition sweep, dark filtered whoosh, soft low-pass wash
+bridge_highpass_reveal | scene_bridge | high-pass reveal | Open a scene into clarity or a brighter environment when the story supports it. | Gradually reveal high frequencies on a soft texture; avoid a sharp hiss. | airy filtered reveal, soft high-pass sweep, gentle bright wash
+bridge_granular_morph | scene_bridge | granular texture morph | Connect an identity or environment transformation where an abstract texture is justified. | Morph a short, non-vocal texture; avoid intelligible or voice-like samples. | granular ambient texture, abstract sound morph, soft synthetic texture
+bridge_echo_tail | scene_bridge | short echo tail | Carry a meaningful sound idea into the next scene when the narration benefits from resonance. | Add a short, quiet delay tail to a suitable source; do not create speech-like repeats. | short ambient echo, soft delayed texture, distant echo tail
+bridge_reverb_tail | scene_bridge | reverb tail | Let a narrated or musical moment breathe into the next scene. | Add a restrained reverb tail to a suitable source; do not wash over the next narration. | soft reverb tail, ambient reverberation, gentle resonance tail
+bridge_stereo_sweep | scene_bridge | stereo sweep | Add gentle spatial motion across a boundary only when the output mix supports stereo. | Pan a quiet texture across the stereo field; keep mono playback compatible. | subtle stereo whoosh, gentle spatial sweep, soft moving ambience
+bridge_heartbeat_pulse | scene_bridge | slow pulse | Reflect a narrated bodily rhythm or tension shift when explicitly relevant. | Use one or two subdued pulses; do not add a regular beat under dense narration. | slow muted pulse, soft heartbeat thump, subtle low pulse
+bridge_tonal_gliss | scene_bridge | tonal glide | Link two moods with a restrained pitch movement when a tonal bridge is appropriate. | Glide a soft, non-vocal tone briefly between sections; avoid a lead melody. | soft tonal glide, gentle pitch sweep, ambient transition tone
+bridge_soft_chime | scene_bridge | soft chime | Mark a delicate reveal only when a clear, bright accent suits the established sound brief. | Use a single quiet, non-musical chime with a short tail; avoid bell-like repetition. | single soft chime, muted high chime, gentle reveal tone
+bridge_wave_surge | scene_bridge | wave surge | Connect scenes where the narration or visual establishes a changing ocean current. | Use a short, smooth swell of water; avoid a crash unless explicitly narrated. | gentle ocean swell, soft current wash, underwater wave sweep
+bridge_organic_rumble | scene_bridge | organic rumble | Support a biological or environmental scale shift when the story establishes it. | Use a short, soft, non-mechanical low texture; avoid monster-like effects. | soft organic rumble, low natural drone, subtle deep texture
+bridge_texture_reverse | scene_bridge | reversed texture | Suggest a genuine transition in identity, time, or perspective with an abstract texture. | Reverse a quiet, non-vocal texture and keep its end clean. | reversed ambient texture, soft reverse wash, gentle reversed sweep
+bridge_sub_bass_release | scene_bridge | sub-bass release | Release a sustained tension at a major story turn without a loud hit. | Let a low tone fall away smoothly; keep playback subtle and avoid excessive bass. | soft sub bass release, low drone fade, gentle bass drop
+bridge_air_swell | scene_bridge | airy swell | Open into a spacious or reflective scene when the narration leaves room. | Use a light, non-vocal air texture that fades before it competes with speech. | airy ambient swell, soft air sweep, quiet atmospheric rise
+bridge_tension_release | scene_bridge | tension release | Mark the end of a clearly built tension passage, not every scene boundary. | Resolve a restrained texture into quiet; do not add a triumphant sting. | subtle tension release, soft resolving swell, gentle release tone
+bridge_texture_dissolve | scene_bridge | texture dissolve | Blend two related atmospheres when a seamless change is better than a discrete effect. | Cross-morph two quiet textures without introducing a distinct event. | ambient texture dissolve, soft sound transition, gentle atmosphere blend

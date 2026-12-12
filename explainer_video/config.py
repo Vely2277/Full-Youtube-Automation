@@ -80,7 +80,9 @@ class Settings:
         load_dotenv()
         settings = cls(
             image_api_path=os.getenv("IMAGE_API_PATH", "/image-generation").strip(),
-            image_model=os.getenv("IMAGE_MODEL", "Z-Image-Turbo").strip(),
+            image_model=os.getenv(
+                "IMAGE_MODEL", "unsloth/Z-Image-Turbo"
+            ).strip(),
             depth_api_base_url=_optional_string("DEPTH_API_BASE_URL"),
             depth_api_path=os.getenv("DEPTH_API_PATH", "/depth-checker").strip(),
             depth_api_token=_optional_string("DEPTH_API_TOKEN"),

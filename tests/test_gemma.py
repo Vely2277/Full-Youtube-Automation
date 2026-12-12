@@ -13,7 +13,11 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from explainer_video.api import APIContractError
+from explainer_video.api import (
+    APIContractError,
+    JobFailedError,
+    JobSubmissionError,
+)
 from explainer_video.config import Settings
 from explainer_video.gemma import (
     ChatReply,
@@ -28,7 +32,7 @@ from explainer_video.gemma import (
     parse_json_response,
 )
 from explainer_video.gemma_cli import _choose_mode, _parser
-from explainer_video.gemma_project import GemmaProject
+from explainer_video.gemma_project import GemmaProject, _retry_scene_asset_request
 from explainer_video.gemma_prompts import (
     MODE_OPTIONS,
     STAGES,
@@ -404,6 +408,30 @@ class FakeSceneAssetClient:
 
 
 class GemmaTests(unittest.TestCase):
+    def test_terminal_job_failures_do_not_submit_another_attempt(self):
+        for error_type in (JobFailedError, JobSubmissionError):
+            with self.subTest(error_type=error_type.__name__):
+                attempts = []
+
+                def request():
+                    attempts.append("submitted")
+                    raise error_type("upstream unavailable")
+
+                with patch(
+                    "explainer_video.gemma_project.time.sleep"
+                ), self.assertRaisesRegex(
+                    RuntimeError,
+                    "stopped after one job failure",
+                ):
+                    _retry_scene_asset_request(
+                        "Image generation",
+                        "C01_S001",
+                        request,
+                        lambda response: response,
+                    )
+
+                self.assertEqual(attempts, ["submitted"])
+
     def test_scene_asset_cli_parses_scene_id_selection(self):
         args = _parser().parse_args(
             [
@@ -418,6 +446,39 @@ class GemmaTests(unittest.TestCase):
         )
 
         self.assertEqual(args.scene_ids, ["S023", "S010", "S019"])
+
+    def test_assemble_video_cli_parses_overwrite_option(self):
+        args = _parser().parse_args(
+            [
+                "assemble-video",
+                "--project",
+                "rooftop-garden",
+                "--overwrite",
+            ]
+        )
+
+        self.assertTrue(args.overwrite)
+
+    def test_audio_cli_parses_production_commands(self):
+        plan_args = _parser().parse_args(
+            ["plan-audio", "--project", "rooftop-garden", "--overwrite"]
+        )
+        review_args = _parser().parse_args(
+            ["review-audio", "--project", "rooftop-garden"]
+        )
+        search_args = _parser().parse_args(
+            [
+                "search-download-audio",
+                "--project",
+                "rooftop-garden",
+                "--max-results-per-query",
+                "8",
+            ]
+        )
+
+        self.assertTrue(plan_args.overwrite)
+        self.assertEqual(review_args.command, "review-audio")
+        self.assertEqual(search_args.max_results_per_query, 8)
 
     def test_long_request_logs_waiting_heartbeat(self):
         class SlowGemmaClient:
@@ -522,6 +583,38 @@ class GemmaTests(unittest.TestCase):
         )
         self.assertEqual(request["max_tokens"], MAX_GENERATION_TOKENS)
         self.assertIn("response_format", request)
+
+    def test_client_accepts_review_specific_generation_limit(self):
+        settings = project_settings(Path("projects"))
+
+        class CompletionStream:
+            def __enter__(self):
+                return iter(
+                    [
+                        SimpleNamespace(
+                            choices=[
+                                SimpleNamespace(
+                                    delta=SimpleNamespace(content="ok"),
+                                    finish_reason="stop",
+                                )
+                            ]
+                        )
+                    ]
+                )
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+        with patch("explainer_video.gemma.OpenAI") as openai:
+            completion = openai.return_value.chat.completions.create
+            completion.return_value = CompletionStream()
+            client = GemmaClient(settings)
+            client.complete(
+                [{"role": "user", "content": "Review the complete plan."}],
+                max_tokens=20_000,
+            )
+
+        self.assertEqual(completion.call_args.kwargs["max_tokens"], 20_000)
 
     def test_streaming_stops_when_output_repeats(self):
         repeated_line = (
@@ -1220,8 +1313,11 @@ class GemmaTests(unittest.TestCase):
             )
             self.assertEqual(
                 loaded.status()["next_stage"],
-                "complete",
+                "assemble-video",
             )
+            (loaded.path / "09_final_video.mp4").write_bytes(b"mock final video")
+            self.assertTrue(loaded.status()["final_video_ready"])
+            self.assertEqual(loaded.status()["next_stage"], "complete")
             self.assertTrue(loaded.status()["scene_timing_ready"])
             self.assertTrue(loaded.status()["scene_visuals_ready"])
             self.assertEqual(loaded.status()["scene_assets_complete"], 6)
